@@ -1,6 +1,7 @@
 #!/bin/sh
-# Removes herdr-baa. The Space binding goes first, so terminals get their spaces even if the
-# rest fails. By hand: delete "space" from the "terminal" section of ~/.config/herdr-app/keys.json.
+# Removes herdr-baa (also `install.sh --uninstall`). The Space binding goes first, so terminals get
+# their spaces even if the rest fails. By hand: delete "space" from the "terminal" section of
+# ~/.config/herdr-app/keys.json. Whisper models and Piper voices stay: other tools may use them.
 set -u
 app="${HERDR_APP_HOME:-$HOME/.config/herdr-app}"
 data="$app/data/herdr-baa"
@@ -22,4 +23,4 @@ if [ -f "$data/daemon.json" ] && [ -n "$node" ]; then
   [ -n "$pid" ] && kill "$pid" 2>/dev/null
 fi
 rm -rf "$app/mods/baa-space" "$app/mods/baa-dictation" "$app/mods/baa-panel" "$lib" "$data"
-echo "herdr-baa: removed"
+echo "herdr-baa: removed (models in ~/.local/share/whisper and voices in ~/.local/share/piper/voices kept)"

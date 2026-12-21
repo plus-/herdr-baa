@@ -8,13 +8,30 @@ holds it all.
 
 ![herdr-baa](preview.png)
 
+## Install it (for agents)
+
+Don't copy `mods/` alone: herdr-baa needs its helper, sox, whisper.cpp, Piper and a model, which
+the installer sets up. It can't ask its questions through an agent's tool, so ask first: tell the
+person it installs what's missing with Homebrew (sox, whisper-cpp, node) and Piper with uv, runs a
+local helper, and downloads a 574 MB dictation model and two reading voices from Hugging Face. With
+their OK:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/plus-/herdr-baa/main/install.sh | sh -s -- --yes
+```
+
+Without it, `--no-models` installs no model or voice (they pick them in `Voice: settings`), and
+without `--yes` nothing missing gets installed: the installer stops and says what to install.
+
+It updates the same way, or from `Voice: settings` (Update).
+
 ## What you see
 
 - **Nothing new on screen while you work.** The mods have no pane of their own (`"place": "none"`).
 - **Dictating**, in the agent's input line: the words heard so far, then the agent's cursor, standing
   on a block character (`▆ ▅ ▄ ▃ ▂ ▁` or a space). The cursor draws it inverted, so it reads as a
   cursor shortened from the bottom: a thin band at the top in silence, a full block on a loud voice.
-- **Voice: settings**, a 440×540 dialog in the theme's `popover` color, 16px padding, 13px text:
+- **Voice: settings**, a 440×720 dialog in the theme's `popover` color, 16px padding, 13px text:
   - a title row: `Voice settings`, and `Esc` (muted, clickable) on the right;
   - two setting rows, each with a medium title, an 11px muted detail line, `ON` (accent) or `OFF`
     (muted) in words, and a 40×22 switch (accent track when on, `input` when off, an 18px round knob
@@ -24,7 +41,11 @@ holds it all.
   - a muted line, then the Piper voices grouped by language (the language's native name, 11px muted),
     one 6px-rounded row each: a `✓` in the accent color for the chosen one, the voice's name, its
     quality on the right (11px muted); the chosen row and hovered rows on an `input` background.
-    The list scrolls.
+    Above the voices, the dictation models (name, a muted detail line, the size or `Download · <size>`
+    in the accent color, a percentage while it downloads). Under each language, `More <language>
+    voices (n)` opens the voices to download. Models and voices scroll; a muted line at the bottom
+    gives the version and whether it's up to date, and an `Update` banner sits under the title when
+    a release is out.
 
 ## How it behaves
 
@@ -50,7 +71,9 @@ holds it all.
   message stops it; a dictation silences it until the agent's next turn; the end of the turn (the
   terminal's status leaves `working`) lets it finish. It stays on across restarts.
 - **Voice: settings**: the switches act at once. A click on a voice saves it for its language and the
-  voice says a sample sentence.
+  voice says a sample sentence; on a model, dictation uses it from the next one. A click on one to
+  download starts it; the first model downloaded becomes the one used. Update runs the installer and
+  says when the new version is in.
 
 ## Built from
 
@@ -75,7 +98,13 @@ holds it all.
   status `blocked` → the question and its choices, or the permission, read as written in the
   question's language and voice; Claude Code writes the question only once answered, so the
   generic sentence instead, in the last answer's language: #2).
-- `install.sh` / `uninstall.sh`; `keys.json` holds the Space binding.
+- `models.mjs`: whisper.cpp models and Piper voices downloaded from Hugging Face at pinned revisions,
+  each file checked (size, SHA-256 or Piper's MD5) before it takes its place; `update.mjs`: GitHub's
+  latest release, asked once a day, and the update (the install line, run detached).
+- `install.sh`: a release (`herdr-baa-<v>.tar.gz` + `SHA256SUMS`, checked) unpacked to
+  `~/.local/share/herdr-baa/<v>`, `current` pointing at it, the version before kept and restored if
+  the install fails; in a clone, the clone. `scripts/setup.sh` does the install; `uninstall.sh`;
+  `keys.json` holds the Space binding.
 
 ## Watch out
 

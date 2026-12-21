@@ -1,0 +1,26 @@
+# A tag vX.Y.Z (matching VERSION) publishes the release install.sh downloads.
+name: release
+on:
+  push:
+    tags: ["v*.*.*"]
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Check
+        run: |
+          [ "v$(cat VERSION)" = "$GITHUB_REF_NAME" ] || { echo "VERSION is $(cat VERSION), the tag $GITHUB_REF_NAME"; exit 1; }
+          sh -n install.sh && sh -n uninstall.sh && sh -n scripts/setup.sh
+          for f in daemon/*.mjs mods/*/main.js; do node --check "$f"; done
+      - name: Pack
+        run: scripts/pack.sh
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --title "$GITHUB_REF_NAME" --generate-notes

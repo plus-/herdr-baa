@@ -23,47 +23,45 @@ Mac: whisper.cpp for dictation, Piper for the voice.
 
 ## Install
 
-macOS only for now. You need Herdr, Node 20+, and:
+macOS, with [Herdr](https://herdr.dev) installed and started once:
 
 ```sh
-brew install sox whisper-cpp
-mkdir -p ~/.local/share/whisper
-curl -L -o ~/.local/share/whisper/ggml-large-v3-turbo-q5_0.bin \
-  https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin
+curl -fsSL https://raw.githubusercontent.com/plus-/herdr-baa/main/install.sh | sh
 ```
 
-For reading aloud, Piper and at least one voice (any from
-[rhasspy/piper-voices](https://huggingface.co/rhasspy/piper-voices), the `.onnx` with its `.onnx.json`):
+No clone. It downloads the latest release, checks its SHA-256, and installs it in
+`~/.local/share/herdr-baa`. Before anything else, it asks:
 
-```sh
-uv tool install piper-tts
-mkdir -p ~/.local/share/piper/voices && cd ~/.local/share/piper/voices
-base=https://huggingface.co/rhasspy/piper-voices/resolve/main
-curl -LO $base/en/en_US/ryan/medium/en_US-ryan-medium.onnx -LO $base/en/en_US/ryan/medium/en_US-ryan-medium.onnx.json
-curl -LO $base/fr/fr_FR/siwis/medium/fr_FR-siwis-medium.onnx -LO $base/fr/fr_FR/siwis/medium/fr_FR-siwis-medium.onnx.json
-```
+- to install what's missing with [Homebrew](https://brew.sh): `sox` and `whisper-cpp` for dictation,
+  `node` (20 or newer) for the helper;
+- to install [Piper](https://github.com/OHF-Voice/piper1-gpl) for reading aloud (`uv tool install piper-tts`);
+- to download the dictation model (Large v3 Turbo, 574 MB) and a reading voice for your language
+  and English (about 60 MB each), from Hugging Face, each file checked against its checksum.
 
-The rewrite for the ear uses the [Claude Code](https://claude.com/claude-code) CLI (`claude -p`,
-Haiku). Without it, set `"rewrite": false` (below) and answers are read as plain text.
+Then it copies the mods into Herdr, checks the microphone (macOS asks for access the first time) and
+binds Space in terminals. Every model and voice can also be picked later in `Voice: settings`.
 
-Then:
+`--yes` answers yes to everything, `--no-models` skips the downloads, `--version 0.1.0` picks a
+release. The rewrite for the ear uses the [Claude Code](https://claude.com/claude-code) CLI
+(`claude -p`, Haiku); without it, answers are read as plain text.
 
-```sh
-git clone https://github.com/plus-/herdr-baa && cd herdr-baa
-./install.sh
-```
+From a clone, for development: `./install.sh` installs the clone.
 
-It copies the mods into Herdr, installs the helper in `~/.local/share/herdr-baa`, checks the
-microphone (macOS asks for access the first time) and binds Space in terminals. Run it again to update.
+## Update
+
+`Voice: settings` shows when a new release is out: **Update** installs it. Or run the install line
+again. The version before stays in `~/.local/share/herdr-baa`, and comes back if the new one fails to
+install. Settings, models and voices are kept.
 
 ## Remove
 
 ```sh
-./uninstall.sh
+curl -fsSL https://raw.githubusercontent.com/plus-/herdr-baa/main/install.sh | sh -s -- --uninstall
 ```
 
-If Space ever stops typing in terminals, turn dictation off in `Voice: settings`, or delete
-`"space"` from the `"terminal"` section of `~/.config/herdr-app/keys.json`.
+Models (`~/.local/share/whisper`) and voices (`~/.local/share/piper/voices`) stay. If Space ever stops
+typing in terminals, turn dictation off in `Voice: settings`, or delete `"space"` from the
+`"terminal"` section of `~/.config/herdr-app/keys.json`.
 
 ## Settings
 
@@ -72,7 +70,8 @@ If Space ever stops typing in terminals, turn dictation off in `Voice: settings`
 ```json
 {
   "dictation": { "model": "~/.local/share/whisper/ggml-large-v3-turbo-q5_0.bin", "language": "auto", "live": true, "send": false, "vocabulary": ["Okarito", "SOS"] },
-  "speech": { "rewrite": true, "model": "haiku", "lengthScale": 1.0, "engine": "piper" }
+  "speech": { "rewrite": true, "model": "haiku", "lengthScale": 1.0, "engine": "piper" },
+  "updates": { "check": true }
 }
 ```
 
@@ -80,8 +79,10 @@ If Space ever stops typing in terminals, turn dictation off in `Voice: settings`
   `send`: releasing Space submits the dictated text, no Enter needed (also in `Voice: settings`).
   `vocabulary`: words whisper should know, on top of the ones it gets on its own: the project's name,
   branch and recent files, and the names and identifiers of the agent's conversation.
+- `dictation.model`: the model's path; `Voice: settings` sets it.
 - `speech.rewrite`: rewrite answers for the ear with `claude -p`. `model`: the model it uses.
   `lengthScale`: Piper's speed (above 1 is slower). `engine`: `say` uses macOS's voices instead of Piper.
+- `updates.check`: ask GitHub once a day whether a new release is out (`false`: never).
 
 ## How it works
 
@@ -92,10 +93,15 @@ If Space ever stops typing in terminals, turn dictation off in `Voice: settings`
   notification says so and only the first 10 minutes are inserted.
 - `baa-panel` is `Voice: settings`.
 - `baad` (Node, on 127.0.0.1 with a token) records with sox, transcribes with whisper.cpp, follows the
-  agents' session files (`~/.claude`, `~/.pi`) to read their answers, and speaks with Piper.
+  agents' session files (`~/.claude`, `~/.pi`) to read their answers, and speaks with Piper. It also
+  downloads models and voices, and runs the update.
+- Releases: a tag `vX.Y.Z` matching `VERSION` makes GitHub Actions publish `herdr-baa-X.Y.Z.tar.gz` and
+  `SHA256SUMS` (`scripts/pack.sh`); `install.sh` installs one with `scripts/setup.sh`.
 
 Privacy: audio and transcription stay on your Mac. With the rewrite on, each answer's text goes to
-Claude through your own `claude` CLI, as your agent's answers already do.
+Claude through your own `claude` CLI, as your agent's answers already do. The helper goes online for three
+things only: the models and voices you download (Hugging Face), the list of Piper voices (once a
+week), and the update check (GitHub, once a day; nothing is sent but the request).
 
 ## License
 

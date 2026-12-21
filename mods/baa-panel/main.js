@@ -3,14 +3,19 @@
 //   and whether releasing it sends (settings.json's dictation.send);
 // - reading: whether the focused terminal's agent has its answers read aloud as they come (baad then
 //   follows the agent's session);
-// - the Piper voices installed, by language: a click makes one read its language from now on, and it
-//   says so in its own voice (voices.json).
+// - the dictation model: the installed ones and the ones to download (models.mjs), a click uses or
+//   downloads one;
+// - the Piper voices, by language: a click on an installed one makes it read its language from now on,
+//   and it says so in its own voice (voices.json); the others download on a click;
+// - herdr-baa's version, and an Update button when a newer release is out (update.mjs).
 
 import { View, div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { appHome, checking, closeOverlay, exec, focused, hc, home, props, readTextFile, theme, writeTextFile } from "herdr";
 
 const START_WAIT_MS = 4000;
+const POLL_MS = 500;
+const UPDATE_WAIT_MS = 10 * 60_000;
 const DATA = () => `${appHome()}/data/herdr-baa`;
 const KEYS = () => `${appHome()}/keys.json`;
 const SETTINGS = () => `${DATA()}/settings.json`;
@@ -28,6 +33,13 @@ export default class VoicePanel extends View {
     this.dictationWhy = null;
     this.send = null; // settings.json's dictation.send
     this.sendWhy = null;
+    this.models = null; // GET /models
+    this.available = null; // GET /speech/available
+    this.downloads = {}; // key → {done, total, error}
+    this.more = new Set(); // languages whose voices to download are shown
+    this.update = null; // GET /update
+    this.updating = null; // what the update says
+    this.polling = false;
     if (checking()) return;
     cx.spawn(async (cx) => {
       try {
@@ -42,8 +54,97 @@ export default class VoicePanel extends View {
           this.on = (await call(this.baad, "POST", "/speech/state", { address: this.terminal?.address ?? t })).on;
         }
         this.list = await call(this.baad, "GET", "/speech/voices");
+        this.models = await call(this.baad, "GET", "/models");
+        this.downloads = this.models.downloads;
       } catch (e) {
         this.error = message(e);
+      }
+      cx.notify();
+      if (Object.keys(this.downloads).length) this.poll(cx);
+      await this.refreshOthers(cx);
+    });
+  }
+
+  // What needs the network comes after the rest is shown: the voices to download, and the update check.
+  async refreshOthers(cx) {
+    try {
+      this.available = await call(this.baad, "GET", "/speech/available");
+    } catch (e) {
+      this.available = { error: message(e), voices: [] };
+    }
+    cx.notify();
+    try {
+      this.update = await call(this.baad, "GET", "/update");
+    } catch {}
+    cx.notify();
+  }
+
+  download(key, cx) {
+    cx.spawn(async (cx) => {
+      try {
+        this.downloads = (await call(this.baad, "POST", "/download", { key })).downloads;
+      } catch (e) {
+        this.downloads = { ...this.downloads, [key]: { done: 0, total: 0, error: message(e) } };
+      }
+      cx.notify();
+      this.poll(cx);
+    });
+  }
+
+  // Follows the downloads until none runs; the lists are read again as each ends.
+  poll(cx) {
+    if (this.polling) return;
+    this.polling = true;
+    cx.spawn(async (cx) => {
+      try {
+        for (;;) {
+          await cx.sleep(POLL_MS);
+          const before = Object.keys(this.downloads).filter((k) => !this.downloads[k].error);
+          this.downloads = (await call(this.baad, "GET", "/downloads")).downloads;
+          if (before.some((k) => !this.downloads[k])) {
+            this.models = await call(this.baad, "GET", "/models");
+            this.list = await call(this.baad, "GET", "/speech/voices");
+            this.available = await call(this.baad, "GET", "/speech/available");
+          }
+          cx.notify();
+          if (!Object.values(this.downloads).some((d) => !d.error)) break;
+        }
+      } catch {}
+      this.polling = false;
+    });
+  }
+
+  useModel(id, cx) {
+    cx.spawn(async (cx) => {
+      try {
+        this.models = await call(this.baad, "POST", "/models/use", { id });
+      } catch (e) {
+        this.error = message(e);
+      }
+      cx.notify();
+    });
+  }
+
+  // The installer replaces the helper and these mods: done when install.json names the new version.
+  runUpdate(cx) {
+    const want = this.update?.latest;
+    this.updating = `Updating to ${want}…`;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        await call(this.baad, "POST", "/update/run");
+        const end = Date.now() + UPDATE_WAIT_MS;
+        while (Date.now() < end) {
+          await cx.sleep(1000);
+          const now = JSON.parse((await readTextFile(`${DATA()}/install.json`)) ?? "{}");
+          if (now.version === want) {
+            this.updating = `Updated to ${want}: reopen Voice settings to see what's new`;
+            return cx.notify();
+          }
+        }
+        this.updating = `The update didn't finish: see ${DATA()}/update.log`;
+      } catch (e) {
+        this.updating = `The update failed: ${message(e)}`;
       }
       cx.notify();
     });
@@ -130,26 +231,104 @@ export default class VoicePanel extends View {
         .child(div().id("close").px(6).rounded(4).text_color(t.muted).cursor_pointer().hover((s) => s.bg(t.input))
           .on_click(() => closeOverlay(props()?.overlay)).child("Esc")));
     if (this.error) return body.child(div().text_color(t.blocked).child(this.error));
-    if (!this.list) return body.child(div().text_color(t.muted).child("Loading…"));
-    body = body.child(this.sections(t));
-    const { voices, chosen, engine } = this.list;
-    if (engine !== "piper") return body.child(div().text_color(t.muted).child("Reading uses macOS's say: set speech.voice in settings.json"));
-    if (!voices.length) return body.child(div().text_color(t.muted).child("No Piper voice installed in ~/.local/share/piper/voices"));
-    const langs = [...new Set(voices.map((v) => v.lang))];
-    const groups = langs.map((lang) => v_flex().gap(2)
-      .child(div().text_size(11).text_color(t.muted).pb(2).child(voices.find((v) => v.lang === lang).language))
-      .children(voices.filter((v) => v.lang === lang).map((v) => {
-        const on = chosen[lang] === v.id;
-        return h_flex().id(`v-${v.id}`).px(10).py(6).gap(8).items_center().rounded(6).cursor_pointer()
-          .when(on, (e) => e.bg(t.input)).hover((s) => s.bg(t.input))
-          .on_click((_e, cx) => this.pick(v.id, cx))
-          .child(div().w(14).text_color(t.accent).child(on ? "✓" : ""))
-          .child(div().flex_1().child(v.name))
-          .child(div().text_size(11).text_color(t.muted).child(v.quality));
-      })));
-    return body.child(div().text_size(12).text_color(t.muted).child("Reading voice: click one to hear it, it reads its language from now on."))
-      .child(v_flex().id("voices").flex_1().gap(12).overflow_y_scroll().children(groups));
+    if (!this.list || !this.models) return body.child(div().text_color(t.muted).child("Loading…"));
+    body = body.when(Boolean(this.update?.available || this.updating), (e) => e.child(this.updateBanner(t)))
+      .child(this.sections(t));
+    return body
+      .child(v_flex().id("lists").flex_1().gap(16).overflow_y_scroll()
+        .child(this.modelList(t))
+        .child(this.voiceList(t)))
+      .child(div().text_size(11).text_color(t.muted).child(versionLine(this.update)));
   }
+
+  updateBanner(t) {
+    const u = this.update;
+    const row = h_flex().gap(10).items_center().px(10).py(8).rounded(6).bg(t.input)
+      .child(div().flex_1().child(this.updating ?? `herdr-baa ${u.latest} is out (you have ${u.version})`));
+    if (this.updating) return row;
+    return row.child(button(t, "update", "Update", (cx) => this.runUpdate(cx)));
+  }
+
+  modelList(t) {
+    const rows = this.models.models.map((m) => {
+      const key = `whisper:${m.id}`;
+      const job = this.downloads[key];
+      const right = m.installed ? size(m.size) : job ? progress(job) : `Download · ${size(m.size)}`;
+      return h_flex().id(`m-${m.id}`).px(10).py(6).gap(8).items_center().rounded(6).cursor_pointer()
+        .when(m.chosen, (e) => e.bg(t.input)).hover((s) => s.bg(t.input))
+        .on_click((_e, cx) => (m.installed ? this.useModel(m.id, cx) : !job || job.error ? this.download(key, cx) : null))
+        .child(div().w(14).text_color(t.accent).child(m.chosen ? "✓" : ""))
+        .child(v_flex().flex_1().gap(1)
+          .child(div().child(m.recommended ? `${m.name} (recommended)` : m.name))
+          .child(div().text_size(11).text_color(job?.error ? t.blocked : t.muted).child(job?.error ?? m.detail)))
+        .child(div().text_size(11).text_color(m.installed ? t.muted : t.accent).child(right));
+    });
+    const none = !this.models.models.some((m) => m.installed);
+    return v_flex().gap(2)
+      .child(heading("Dictation model"))
+      .when(none, (e) => e.child(div().text_size(12).text_color(t.blocked).pb(4).child("Dictation needs a model: download one.")))
+      .children(rows);
+  }
+
+  voiceList(t) {
+    const { voices, chosen, engine } = this.list;
+    const head = heading("Reading voice");
+    if (engine !== "piper") return v_flex().gap(4).child(head).child(div().text_color(t.muted).child("Reading uses macOS's say: set speech.voice in settings.json"));
+    const extra = (this.available?.voices ?? []).filter((v) => !v.installed);
+    const langs = [...new Set([...voices.map((v) => v.lang), ...extra.map((v) => v.lang)])];
+    const groups = langs.map((lang) => {
+      const mine = voices.filter((v) => v.lang === lang);
+      const more = extra.filter((v) => v.lang === lang);
+      const open = this.more.has(lang) || !mine.length;
+      const label = mine[0]?.language ?? more[0]?.language ?? lang;
+      return v_flex().gap(2)
+        .child(div().text_size(11).text_color(t.muted).pb(2).child(label))
+        .children(mine.map((v) => {
+          const on = chosen[lang] === v.id;
+          return h_flex().id(`v-${v.id}`).px(10).py(6).gap(8).items_center().rounded(6).cursor_pointer()
+            .when(on, (e) => e.bg(t.input)).hover((s) => s.bg(t.input))
+            .on_click((_e, cx) => this.pick(v.id, cx))
+            .child(div().w(14).text_color(t.accent).child(on ? "✓" : ""))
+            .child(div().flex_1().child(v.name))
+            .child(div().text_size(11).text_color(t.muted).child(v.quality));
+        }))
+        .when(Boolean(more.length) && !open, (e) => e.child(div().id(`more-${lang}`).px(10).py(4).text_size(12).text_color(t.accent).cursor_pointer()
+          .on_click((_e, cx) => (this.more.add(lang), cx.notify())).child(`More ${label} voices (${more.length})`)))
+        .when(open, (e) => e.children(more.map((v) => {
+          const key = `voice:${v.id}`;
+          const job = this.downloads[key];
+          return h_flex().id(`d-${v.id}`).px(10).py(6).gap(8).items_center().rounded(6).cursor_pointer().hover((s) => s.bg(t.input))
+            .on_click((_e, cx) => (!job || job.error ? this.download(key, cx) : null))
+            .child(div().w(14))
+            .child(div().flex_1().text_color(t.muted).child(`${v.name} · ${v.region}`))
+            .child(div().text_size(11).text_color(job?.error ? t.blocked : t.accent).child(job?.error ? "Failed: retry" : job ? progress(job) : `Download · ${size(v.size)}`));
+        })));
+    });
+    return v_flex().gap(4).child(head)
+      .child(div().text_size(12).text_color(t.muted).child(voices.length ? "Click one to hear it: it reads its language from now on." : "Reading aloud needs a voice: download one."))
+      .when(Boolean(this.available?.error), (e) => e.child(div().text_size(11).text_color(t.blocked).child(`Voices to download: ${this.available.error}`)))
+      .children(groups);
+  }
+}
+
+function heading(text) {
+  return div().font_medium().pt(4).pb(2).child(text);
+}
+
+function button(t, id, label, onClick) {
+  return div().id(id).px(10).py(4).rounded(6).bg(t.accent).text_color(t.popover).font_medium().cursor_pointer()
+    .on_click((_e, cx) => onClick(cx)).child(label);
+}
+
+const size = (bytes) => (bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)} GB` : `${Math.round(bytes / 1e6)} MB`);
+const progress = (job) => (job.error ? "Failed: retry" : job.total ? `${Math.floor((100 * job.done) / job.total)}%` : "Starting…");
+
+function versionLine(u) {
+  if (!u) return "herdr-baa";
+  const v = `herdr-baa ${u.version ?? ""}`.trim();
+  if (u.source === "dev") return `${v} · installed from a clone`;
+  if (!u.checks) return `${v} · update check off`;
+  return u.available ? `${v} · ${u.latest} available` : `${v} · up to date`;
 }
 
 async function call(v, method, path, body) {

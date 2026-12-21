@@ -1,0 +1,13 @@
+name: check
+on: [push, pull_request]
+jobs:
+  check:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: sh -n install.sh && sh -n uninstall.sh && sh -n scripts/setup.sh && sh -n scripts/pack.sh
+      - run: for f in daemon/*.mjs mods/*/main.js; do node --check "$f"; done
+      - run: scripts/pack.sh && tar -tzf dist/herdr-baa-*.tar.gz

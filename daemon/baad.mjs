@@ -3,7 +3,9 @@
 // sox's `rec` and transcribes it with whisper.cpp for the baa-dictation mod (one recording at a time),
 // and reads agents' answers aloud as they're written, in the terminals auto-read is on in (auto.mjs,
 // speech.mjs, sessions.mjs), for the baa-panel mod.
-// `--selftest`: records one second and prints how loud it was (install.sh's microphone check).
+// It also downloads dictation models and reading voices (models.mjs) and updates herdr-baa (update.mjs).
+// `--selftest`: records one second and prints how loud it was (the installer's microphone check).
+// `--download <whisper:id|voice:id>`, `--voice-for <lang>`: the installer's downloads.
 import { execFile, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { appendFileSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -12,7 +14,9 @@ import { createServer as netServer } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { AutoReader } from "./auto.mjs";
+import { Models, WHISPER } from "./models.mjs";
 import { chosenVoices, listVoices, Speech } from "./speech.mjs";
+import { Updates } from "./update.mjs";
 import { vocabulary } from "./vocab.mjs";
 
 const HOME = homedir();
@@ -24,6 +28,7 @@ const LOG = join(DATA, "baad.log");
 /** The voice chosen per language, from the voice-voices mod. */
 const VOICES = join(DATA, "voices.json");
 const AUTO = join(DATA, "auto.json");
+const WHISPER_DIR = join(HOME, ".local/share/whisper");
 const VERSION = 1;
 
 const MAX_RECORD_SECONDS = 600;
@@ -59,10 +64,11 @@ function settings() {
   } catch {}
   const d = s.dictation ?? {};
   return {
+    updates: s.updates?.check !== false,
     rec: expand(d.rec ?? "rec"),
     whisper: expand(d.whisper ?? "whisper-cli"),
     server: d.live === false ? null : expand(d.server ?? "whisper-server"),
-    model: expand(d.model ?? ""),
+    model: expand(d.model ?? "") || models.defaultWhisper(),
     language: d.language ?? "auto",
     vocabulary: d.vocabulary ?? [],
   };
@@ -126,6 +132,54 @@ function choose(id) {
 }
 
 const speech = new Speech(join(DATA, "speech"), (line) => log(line));
+const models = new Models({ whisperDir: WHISPER_DIR, voicesDir: speechSettings().voicesDir, cache: join(DATA, "piper-voices.json"), log });
+const updates = new Updates({ installed: join(DATA, "install.json"), cache: join(DATA, "update.json"), logFile: join(DATA, "update.log"), enabled: () => settings().updates, log });
+
+/** `path` is the dictation model from now on; the warm server reloads with it. */
+function useModel(id) {
+  const m = models.whisper(null).find((x) => x.id === id && x.installed);
+  if (!m) throw new Error(`Model ${id} isn't installed`);
+  let s = {};
+  try {
+    s = JSON.parse(readFileSync(SETTINGS, "utf8"));
+  } catch {}
+  (s.dictation ??= {}).model = m.path;
+  writeFileSync(`${SETTINGS}.${process.pid}`, JSON.stringify(s, null, 2) + "\n");
+  renameSync(`${SETTINGS}.${process.pid}`, SETTINGS);
+  server?.close();
+  return dictationModels();
+}
+
+function dictationModels() {
+  return { models: models.whisper(settings().model), downloads: models.progress() };
+}
+
+/** The voices offered: English, the system's language and every language already installed. */
+async function voiceChoices() {
+  const s = speechSettings();
+  const langs = new Set(["en", systemLang(), ...listVoices(s.voicesDir).map((v) => v.lang)]);
+  return { voices: await models.voices([...langs]), downloads: models.progress() };
+}
+
+function systemLang() {
+  return String(process.env.LANG || Intl.DateTimeFormat().resolvedOptions().locale || "en").slice(0, 2).toLowerCase();
+}
+
+/** Downloads `key`; once a first model or voice is in, it's the one used. */
+function download(key) {
+  void models.download(key).then(() => {
+    if (key.startsWith("whisper:") && !readSettings().dictation?.model) useModel(key.slice(8));
+  }, () => {});
+  return { downloads: models.progress() };
+}
+
+function readSettings() {
+  try {
+    return JSON.parse(readFileSync(SETTINGS, "utf8"));
+  } catch {
+    return {};
+  }
+}
 const HC = found(join(HOME, ".local/bin/hc"), "hc");
 const auto = new AutoReader({ speech, settings: speechSettings, log, file: AUTO, hc: HC });
 
@@ -137,7 +191,6 @@ let server = null;
 /** `terminal`: where the words go, for the vocabulary whisper is given. */
 function startRecording(terminal) {
   const s = settings();
-  if (!s.model || !existsSync(s.model)) throw new Error(`No whisper model: set dictation.model in ${SETTINGS}`);
   cancelRecording();
   mkdirSync(DATA, { recursive: true, mode: 0o700 });
   const dir = mkdtempSync(join(DATA, "rec-"));
@@ -411,7 +464,12 @@ async function serve() {
   };
   const routes = {
     "GET /health": async () => ({ ok: true, version: VERSION, pid: process.pid }),
-    "POST /dictation/start": async (body) => (speech.silence(), startRecording(body?.terminal)),
+    "POST /dictation/start": async (body) => {
+      const m = settings().model;
+      if (!m || !existsSync(m)) throw new Error("No dictation model yet: download one in Voice: settings");
+      speech.silence();
+      return startRecording(body?.terminal);
+    },
     "GET /dictation/peek": async () => ({ ...meter(current ? tail(current.wav, BAND_SAMPLES) : null), text: current?.partial ?? "", recording: Boolean(current), full: current ? current.proc.exitCode !== null || current.proc.signalCode !== null : false }),
     "POST /dictation/stop": async () => ({ text: await stopRecording() }),
     "POST /dictation/cancel": async () => (cancelRecording(), {}),
@@ -421,6 +479,14 @@ async function serve() {
     "POST /speech/stop": async () => (speech.silence(), {}),
     "GET /speech/voices": async () => voices(),
     "POST /speech/voice": async (body) => choose(String(body?.id ?? "")),
+    "GET /models": async () => dictationModels(),
+    "POST /models/use": async (body) => useModel(String(body?.id ?? "")),
+    "POST /download": async (body) => download(String(body?.key ?? "")),
+    "GET /downloads": async () => ({ downloads: models.progress() }),
+    "GET /speech/available": async () => voiceChoices(),
+    "GET /update": async () => updates.state(),
+    "POST /update/check": async () => updates.state(true),
+    "POST /update/run": async () => (updates.run(), updates.state()),
     "POST /log": async (body) => (log(`mod: ${String(body?.line ?? "").slice(0, 500)}`), {}),
   };
   const http = createServer(async (req, res) => {
@@ -465,5 +531,25 @@ async function serve() {
   process.on("SIGINT", () => shutdown("SIGINT"));
 }
 
-if (process.argv.includes("--selftest")) selftest().catch((e) => (console.error(e.message), process.exit(1)));
+/** The installer's download: progress on stderr, a failure as the exit code. */
+async function cliDownload(key) {
+  const job = models.download(key);
+  const tick = setInterval(() => {
+    const p = models.progress()[key];
+    if (p?.total) process.stderr.write(`\r  ${key.split(":")[1]}: ${Math.floor((100 * p.done) / p.total)}% of ${Math.round(p.total / 1e6)} MB `);
+  }, 500);
+  try {
+    await job;
+    process.stderr.write("\n");
+  } finally {
+    clearInterval(tick);
+  }
+}
+
+const arg = (name) => (process.argv.includes(name) ? process.argv[process.argv.indexOf(name) + 1] ?? "" : null);
+const fail = (e) => (console.error(String(e?.message ?? e)), process.exit(1));
+if (process.argv.includes("--selftest")) selftest().catch(fail);
+else if (arg("--download") !== null) cliDownload(arg("--download")).catch(fail);
+else if (arg("--voice-for") !== null) models.preferredVoice(arg("--voice-for")).then((v) => console.log(v ?? ""), fail);
+else if (process.argv.includes("--recommended-model")) console.log(WHISPER.find((m) => m.recommended).id);
 else serve();

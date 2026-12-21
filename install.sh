@@ -1,118 +1,125 @@
 #!/bin/sh
-# Installs herdr-baa into the Herdr app: hold Space in an agent's terminal to dictate, and have
-# its answers read aloud as they come ("Voice: settings" in the palette).
-#   ./install.sh               install or update
-#   ./uninstall.sh             remove everything (the Space binding first)
+# herdr-baa's installer, for the Herdr app on macOS:
+#
+#   curl -fsSL https://raw.githubusercontent.com/plus-/herdr-baa/main/install.sh | sh
+#   ./install.sh                  in a clone: installs the clone
+#
+#   install.sh [--version X.Y.Z] [--from FILE|DIR] [--yes] [--no-models] [--uninstall]
+#
+# With no clone, it downloads herdr-baa-<version>.tar.gz and SHA256SUMS from the latest GitHub
+# release (--version picks one; --from takes a local archive, or a folder holding one, with its
+# SHA256SUMS beside it), checks the archive's SHA-256, unpacks it to ~/.local/share/herdr-baa/<version>
+# and runs its scripts/setup.sh. That asks before installing what's missing (Homebrew's sox,
+# whisper-cpp and node; Piper) and before downloading a dictation model and reading voices.
+# Run it again, or click Update in "Voice: settings", to update; the version before stays, and
+# comes back if the new one fails to install.
+#
+#   --yes        install and download without asking
+#   --no-models  no model or voice download (Voice: settings has them)
+#   --update     what the settings' Update button runs: no question, Space left as it is
+#   --uninstall  removes herdr-baa (the Space binding first); models and voices stay
 set -eu
 
-here=$(cd "$(dirname "$0")" && pwd)
-app="${HERDR_APP_HOME:-$HOME/.config/herdr-app}"
-data="$app/data/herdr-baa"
-lib="$HOME/.local/share/herdr-baa"
+# Everything in main, called on the last line: a download cut short runs nothing, and the whole
+# script is read before any command could read the rest of it from the pipe.
+main() {
+repo=plus-/herdr-baa
+base="$HOME/.local/share/herdr-baa"
+version= from= uninstall=
 say() { printf 'herdr-baa: %s\n' "$*"; }
 die() { printf 'herdr-baa: %s\n' "$*" >&2; exit 1; }
 
-[ "$(uname)" = Darwin ] || die "macOS only for now (the paste goes through pbcopy)"
-[ -d "$app" ] || die "no Herdr app home at $app: install Herdr and start it once"
-command -v herdr-app >/dev/null 2>&1 || die "herdr-app not found in PATH"
-node=$(command -v node) || die "node not found: Node 20 or newer is needed"
-"$node" -e 'process.exit(+process.versions.node.split(".")[0] >= 20 ? 0 : 1)' || die "Node 20 or newer is needed ($("$node" --version))"
-command -v rec >/dev/null 2>&1 || die "sox's rec not found: brew install sox"
-command -v whisper-cli >/dev/null 2>&1 || die "whisper.cpp not found: brew install whisper-cpp"
-
-# --- herdr-voice, its earlier name: its helper stopped, its settings and voices kept ------------
-old="$app/data/herdr-voice"
-if [ -d "$old" ]; then
-  [ -f "$app/keys.json" ] && "$node" -e '
-    const fs = require("fs"), f = process.argv[1], keys = JSON.parse(fs.readFileSync(f, "utf8"));
-    const b = keys.terminal?.space;
-    if (!(b?.command === "mod.open" && b?.args?.name === "voice-space")) process.exit(0);
-    delete keys.terminal.space;
-    fs.writeFileSync(f + ".tmp", JSON.stringify(keys, null, 2) + "\n");
-    fs.renameSync(f + ".tmp", f);
-  ' "$app/keys.json"
-  if [ -f "$old/daemon.json" ]; then
-    pid=$("$node" -e 'try { console.log(JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).pid) } catch {}' "$old/daemon.json")
-    [ -n "$pid" ] && kill "$pid" 2>/dev/null
-  fi
-  if [ -d "$data" ]; then rm -rf "$old"; else mv "$old" "$data" && rm -f "$data/daemon.json"; fi
-  [ -f "$data/keys.before-herdr-voice.json" ] && mv "$data/keys.before-herdr-voice.json" "$data/keys.before-herdr-baa.json"
-  rm -rf "$HOME/.local/share/herdr-voice" "$app/mods/voice-space" "$app/mods/voice-dictation" "$app/mods/voice-panel"
-  say "herdr-voice is now herdr-baa: its settings, voices and auto-read terminals are kept"
-fi
-
-# --- settings: the whisper model, once ---------------------------------------------------------
-mkdir -p "$data"
-if [ ! -f "$data/settings.json" ]; then
-  model=""
-  for m in "$HOME"/.local/share/whisper/ggml-large-v3-turbo*.bin "$HOME"/.local/share/whisper/ggml-*.bin; do
-    [ -f "$m" ] && { model=$m; break; }
-  done
-  [ -n "$model" ] || die "no whisper model in ~/.local/share/whisper: download one, e.g.
-  mkdir -p ~/.local/share/whisper && curl -L -o ~/.local/share/whisper/ggml-large-v3-turbo-q5_0.bin \\
-    https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin"
-  live=false; command -v whisper-server >/dev/null 2>&1 && live=true
-  "$node" -e 'const [f, model, live] = process.argv.slice(1);
-    require("fs").writeFileSync(f, JSON.stringify({ dictation: { model, language: "auto", live: live === "true" } }, null, 2) + "\n")' \
-    "$data/settings.json" "$model" "$live"
-  say "settings: $data/settings.json (model $(basename "$model"))"
-fi
-
-# --- the helper ---------------------------------------------------------------------------------
-mkdir -p "$lib"
-cp "$here/daemon/baad.mjs" "$here/daemon/speech.mjs" "$here/daemon/sessions.mjs" "$here/daemon/auto.mjs" "$here/daemon/vocab.mjs" "$lib/"
-printf '#!/bin/sh\nexec "%s" "%s/baad.mjs" "$@"\n' "$node" "$lib" > "$lib/baad"
-chmod +x "$lib/baad"
-if [ -f "$data/daemon.json" ]; then
-  pid=$("$node" -e 'try { console.log(JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).pid) } catch {}' "$data/daemon.json")
-  [ -n "$pid" ] && kill "$pid" 2>/dev/null && say "stopped the running helper (pid $pid): the next dictation starts the new one"
-fi
-
-# --- the mods -----------------------------------------------------------------------------------
-for m in baa-space baa-dictation baa-panel; do
-  rm -rf "$app/mods/$m.new" && cp -R "$here/mods/$m" "$app/mods/$m.new"
-  rm -rf "$app/mods/$m" && mv "$app/mods/$m.new" "$app/mods/$m"
-  herdr-app check "$app/mods/$m" >/dev/null 2>&1 || { herdr-app check "$app/mods/$m"; die "mods/$m doesn't load"; }
-done
-rm -rf "$app/mods/voice-pill" "$app/mods/voice-read" "$app/mods/voice-voices" "$app/mods/voice-toggle" # earlier versions' mods
-say "mods: baa-space, baa-dictation, baa-panel (checked)"
-
-# --- reading aloud (optional) --------------------------------------------------------------------
-if [ -x "$HOME/.local/bin/piper" ] || command -v piper >/dev/null 2>&1; then
-  ls "$HOME"/.local/share/piper/voices/*.onnx >/dev/null 2>&1 || say "reading aloud: no Piper voice in ~/.local/share/piper/voices (see README)"
-else
-  say "reading aloud needs Piper: uv tool install piper-tts, and a voice (see README)"
-fi
-
-# --- auto-read ----------------------------------------------------------------------------------
-# The helper follows the terminals auto-read was on in: it starts again now rather than at the next use.
-if [ -s "$data/auto.json" ] && ! grep -q '"terminals":\[\]' "$data/auto.json"; then
-  nohup "$lib/baad" >>"$data/baad.out" 2>&1 </dev/null &
-  say "auto-read: the helper is back, following its terminals"
-fi
-
-# --- the microphone -----------------------------------------------------------------------------
-if out=$("$lib/baad" --selftest 2>&1); then
-  case $out in
-    *'"loudest":0}'*) say "the microphone records only silence: check System Settings → Privacy & Security → Microphone" ;;
-    *) say "microphone: ok ($out)" ;;
+n=$#
+while [ "$n" -gt 0 ]; do
+  a=$1; shift; n=$((n - 1))
+  case $a in
+    --version|--from)
+      [ "$n" -ge 1 ] || die "$a needs a value"
+      if [ "$a" = --version ]; then version=${1#v}; else from=$1; fi
+      shift; n=$((n - 1)) ;;
+    --uninstall) uninstall=1 ;;
+    -h|--help)
+      if [ -f "$0" ]; then sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'; else echo "see https://github.com/$repo#install"; fi
+      exit 0 ;;
+    *) set -- "$@" "$a" ;; # setup.sh's
   esac
-else
-  say "microphone check failed: $out"
+done
+
+# --- a clone ------------------------------------------------------------------------------------
+here=$(dirname "$0")
+case $0 in *install.sh) tree=1 ;; *) tree= ;; esac
+if [ -n "$tree" ] && [ -f "$here/scripts/setup.sh" ] && [ -z "$version$from" ]; then
+  [ -n "$uninstall" ] && exec sh "$here/uninstall.sh"
+  exec sh "$here/scripts/setup.sh" --source dev "$@" </dev/null
 fi
 
-# --- Space, last --------------------------------------------------------------------------------
-[ -f "$data/keys.before-herdr-baa.json" ] || cp "$app/keys.json" "$data/keys.before-herdr-baa.json" 2>/dev/null || true
-"$node" -e '
-  const fs = require("fs"), f = process.argv[1];
-  const keys = fs.existsSync(f) ? JSON.parse(fs.readFileSync(f, "utf8")) : {};
-  const term = (keys.terminal ??= {});
-  const ours = (b) => b?.command === "mod.open" && b?.args?.name === "baa-space";
-  if (ours(term.space)) process.exit(0);
-  if (term.space) { console.error("Space is already bound in keys.json: " + JSON.stringify(term.space)); process.exit(2); }
-  term.space = { command: "mod.open", args: { name: "baa-space" } };
-  fs.writeFileSync(f + ".tmp", JSON.stringify(keys, null, 2) + "\n");
-  fs.renameSync(f + ".tmp", f);
-' "$app/keys.json" || die "Space left as it was"
-say "done: hold Space in an agent's terminal (Claude Code, Pi, Codex…) and speak; release to insert."
-say "palette (cmd-shift-p): \"Voice: settings\" (dictation, reading aloud, voices). Remove: ./uninstall.sh"
+if [ -n "$uninstall" ]; then
+  [ -f "$base/current/uninstall.sh" ] || die "herdr-baa isn't installed in $base"
+  exec sh "$base/current/uninstall.sh"
+fi
+
+# --- the release archive, checked -----------------------------------------------------------------
+command -v tar >/dev/null 2>&1 || die "tar not found"
+command -v shasum >/dev/null 2>&1 || die "shasum not found"
+mkdir -p "$base"
+work=$(mktemp -d "$base/.download.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+if [ -n "$from" ]; then
+  if [ -d "$from" ]; then
+    dir=$from
+    [ -n "$version" ] || version=$(cd "$dir" && ls herdr-baa-*.tar.gz 2>/dev/null | sed 's/^herdr-baa-//; s/\.tar\.gz$//' | sort -t. -k1,1n -k2,2n -k3,3n | tail -1)
+    [ -n "$version" ] || die "no herdr-baa-<version>.tar.gz in $dir"
+  else
+    dir=$(dirname "$from")
+    version=$(basename "$from" | sed -n 's/^herdr-baa-\(.*\)\.tar\.gz$/\1/p')
+    [ -n "$version" ] || die "$from isn't named herdr-baa-<version>.tar.gz"
+  fi
+  name=herdr-baa-$version.tar.gz
+  [ -f "$dir/$name" ] || die "no $name in $dir"
+  [ -f "$dir/SHA256SUMS" ] || die "no SHA256SUMS beside $dir/$name: nothing installed"
+  cp "$dir/$name" "$dir/SHA256SUMS" "$work/"
+else
+  command -v curl >/dev/null 2>&1 || die "curl not found"
+  if [ -z "$version" ]; then
+    url=$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/$repo/releases/latest") ||
+      die "could not reach https://github.com/$repo/releases/latest"
+    version=${url##*/}; version=${version#v}
+    case $version in [0-9]*.[0-9]*.[0-9]*) ;; *) die "no release of $repo yet (https://github.com/$repo/releases)" ;; esac
+  fi
+  name=herdr-baa-$version.tar.gz
+  dl=https://github.com/$repo/releases/download/v$version
+  say "downloading $name"
+  curl -fsSL "$dl/$name" -o "$work/$name" || die "could not download $dl/$name (is there a release v$version?)"
+  curl -fsSL "$dl/SHA256SUMS" -o "$work/SHA256SUMS" || die "could not download $dl/SHA256SUMS"
+fi
+want=$(awk -v f="$name" '$2 == f || $2 == "*" f { print $1 }' "$work/SHA256SUMS")
+[ -n "$want" ] || die "SHA256SUMS has no line for $name: nothing installed"
+[ "$(shasum -a 256 "$work/$name" | cut -d' ' -f1)" = "$want" ] || die "$name doesn't match its SHA-256: nothing installed"
+
+tar -xzf "$work/$name" -C "$work"
+new=$work/herdr-baa-$version
+[ -f "$new/scripts/setup.sh" ] && [ -f "$new/daemon/baad.mjs" ] || die "$name has no herdr-baa-$version/ with scripts/setup.sh and daemon/baad.mjs"
+[ "$(cat "$new/VERSION")" = "$version" ] || die "$name's VERSION isn't $version"
+
+# --- in place, installed; back to the version before if that fails ---------------------------------
+prev=$(readlink "$base/current" 2>/dev/null || true)
+dest=$base/$version
+old=
+if [ -e "$dest" ]; then old=$work/old; mv "$dest" "$old"; fi
+mv "$new" "$dest"
+if ! sh "$dest/scripts/setup.sh" --source release "$@" </dev/null; then
+  rm -rf "$dest"
+  [ -z "$old" ] || mv "$old" "$dest"
+  if [ -n "$prev" ] && [ -e "$base/$prev" ]; then ln -sfn "$prev" "$base/current"; else rm -f "$base/current"; fi
+  die "herdr-baa $version not installed (see above)${prev:+: $prev is still the one in use}"
+fi
+
+# This version and the one before it; the rest goes.
+for d in "$base"/*/; do
+  v=$(basename "$d")
+  [ "$v" = "$version" ] || [ "$v" = "$prev" ] || [ "$v" = current ] || rm -rf "${d%/}"
+done
+if [ -n "$prev" ] && [ "$prev" != "$version" ]; then say "updated $prev → $version"; fi
+}
+
+main "$@"
