@@ -15,7 +15,7 @@ Mac: whisper.cpp for dictation, Piper for the voice.
   types a space; Escape cancels. Whisper is given the project's words, so names come out right.
 - **Answer a question by voice.** When the agent waits on a question with choices, hold Space and say
   one: its number ("deux", "option 2", "the second") or its label ("Vert"). Its key is pressed for you;
-  anything else is typed as a message. Nothing is typed into the question while you speak.
+  anything else is dropped, with a notice. Nothing is typed into the question while you speak.
 - **Read answers aloud.** For every agent, or only the ones you switch on: each answer is read as the
   agent writes it, rewritten for the ear first (code, tables and commands are summed up, not read).
   Sending a message stops the reading; dictating silences it until the next answer. When the agent

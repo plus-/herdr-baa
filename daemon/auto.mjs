@@ -168,6 +168,17 @@ export class AutoReader {
   }
 
   async status() {
+    // A pass can outlast the interval: two at once would announce a question twice.
+    if (this.looking) return;
+    this.looking = true;
+    try {
+      await this.look();
+    } finally {
+      this.looking = false;
+    }
+  }
+
+  async look() {
     await this.everyAgent();
     for (const [address, w] of this.on) {
       const t = await this.get(address);

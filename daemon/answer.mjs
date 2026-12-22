@@ -1,5 +1,5 @@
 // A dictation that answers a waiting agent's question: the whole of it names one choice, by its number
-// ("deux", "option 2", "the second") or by its label ("Vert"). Anything else is a message, typed as such.
+// ("deux", "option 2", "the second") or by its label ("Vert"). Anything else is dropped: typed into the question, it would be its answer.
 // Whisper hears a lone word badly ("deux" came out "d."; "un" comes out "A"): it's told what to expect.
 const NUMBERS = {
   1: "1 un une premier premiere one first a",

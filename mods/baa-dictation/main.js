@@ -3,7 +3,7 @@
 // cancels). It records through baad (the helper on 127.0.0.1) and writes the words heard so far into
 // the agent's input as they come, then the final text at the release, and Enter with settings.json's
 // dictation.send. When the agent waits on a question, nothing is typed while Space is held, and a
-// dictation that names one of the choices ("deux", "Vert") presses its number instead.
+// dictation that names one of the choices ("deux", "Vert") presses its number instead; any other is dropped.
 // The agent's own cursor shows the voice: it sits on a block character it draws inverted, so the
 // cursor grows with the voice and shrinks in silence, and breathes while the last words are transcribed.
 // The input is edited with backspaces and pastes (through the clipboard, given back at the end);
@@ -72,6 +72,9 @@ export default class VoiceDictation extends View {
         const said = this.released() === "cancel" ? "" : clean(done.r.text);
         if (said && done.r.answer) {
           run("terminal.send_key", { keys: String(done.r.answer), terminal: this.hold.target });
+        } else if (quiet) {
+          // Typed into the question, it would be sent as its answer.
+          if (said) notify({ title: "Not one of the choices", body: `Heard « ${said} »: say its number or its name.` });
         } else {
           await this.show(said && !send ? `${said} ` : said);
           if (said && send) run("terminal.send_key", { keys: "enter", terminal: this.hold.target });
