@@ -13,12 +13,19 @@ Mac: whisper.cpp for dictation, Piper for the voice.
   agent's input as you speak, and the agent's cursor grows and shrinks with your voice. Release to
   get the final text, or have it sent at once (`Send when Space is released`). A short press still
   types a space; Escape cancels. Whisper is given the project's words, so names come out right.
-- **Read answers aloud.** Turn it on in a terminal and each answer is read as the agent writes it,
-  rewritten for the ear first (code, tables and commands are summed up, not read). Sending a message
-  stops the reading; dictating silences it until the next answer. When the agent waits for you, it
-  says so: its question and the choices, or the permission it needs.
+- **Answer a question by voice.** When the agent waits on a question with choices, hold Space and say
+  one: its number ("deux", "option 2", "the second") or its label ("Vert"). Its key is pressed for you;
+  anything else is typed as a message. Nothing is typed into the question while you speak.
+- **Read answers aloud.** For every agent, or only the ones you switch on: each answer is read as the
+  agent writes it, rewritten for the ear first (code, tables and commands are summed up, not read).
+  Sending a message stops the reading; dictating silences it until the next answer. When the agent
+  waits for you, it says so: its question and the choices, or the permission it needs; answering
+  stops it. Two agents never talk over each other: the second waits its turn and its name is said first.
+- **Stop, or hear it again.** `Voice: stop reading` and `Voice: read the last answer again`, in the
+  palette or on a key (below).
 - **One place for it all.** `Voice: settings` in the command palette (⌘⇧P): dictation on or off,
-  reading aloud on or off in the focused terminal, and the reading voice for each language.
+  reading every agent or the ones you pick, the dictation model, the reading voice for each language,
+  and what's missing, with its fix (also `~/.local/share/herdr-baa/baad --doctor`).
 
 ## Install
 
@@ -69,7 +76,7 @@ typing in terminals, turn dictation off in `Voice: settings`, or delete `"space"
 ```json
 {
   "dictation": { "model": "~/.local/share/whisper/ggml-large-v3-turbo-q5_0.bin", "language": "auto", "live": true, "send": false, "vocabulary": ["Okarito", "SOS"] },
-  "speech": { "rewrite": true, "model": "haiku", "lengthScale": 1.0, "engine": "piper" },
+  "speech": { "auto": "picked", "rewrite": true, "model": "haiku", "lengthScale": 1.0, "engine": "piper" },
   "updates": { "check": true }
 }
 ```
@@ -78,10 +85,16 @@ typing in terminals, turn dictation off in `Voice: settings`, or delete `"space"
   `send`: releasing Space submits the dictated text, no Enter needed (also in `Voice: settings`).
   `vocabulary`: words whisper should know, on top of the ones it gets on its own: the project's name,
   branch and recent files, and the names and identifiers of the agent's conversation.
-- `dictation.model`: the model's path; `Voice: settings` sets it.
+- `dictation.model`: the model's path; `Voice: settings` sets it. `answer`: a dictation naming one
+  of a waiting question's choices presses its key (`false`: always typed).
+- `speech.auto`: `all` reads every agent (switch one off in `Voice: settings`), `picked` only the
+  ones switched on.
 - `speech.rewrite`: rewrite answers for the ear with `claude -p`. `model`: the model it uses.
   `lengthScale`: Piper's speed (above 1 is slower). `engine`: `say` uses macOS's voices instead of Piper.
 - `updates.check`: ask GitHub once a day whether a new release is out (`false`: never).
+
+Keys: to stop or replay from anywhere, bind them in `~/.config/herdr-app/keys.json`, for example
+`"global": { "ctrl-alt-s": { "command": "mod.open", "args": { "name": "baa-stop" } }, "ctrl-alt-r": { "command": "mod.open", "args": { "name": "baa-replay" } } }`.
 
 ## How it works
 
@@ -90,7 +103,7 @@ typing in terminals, turn dictation off in `Voice: settings`, or delete `"space"
 - `baa-dictation` records through the helper and edits the agent's input with backspaces and pastes
   (through the clipboard, given back at the end). A dictation lasts up to 10 minutes: past that, a
   notification says so and only the first 10 minutes are inserted.
-- `baa-panel` is `Voice: settings`.
+- `baa-panel` is `Voice: settings`; `baa-stop` and `baa-replay` are its two palette actions.
 - `baad` (Node, on 127.0.0.1 with a token) records with sox, transcribes with whisper.cpp, follows the
   agents' session files (`~/.claude`, `~/.pi`) to read their answers, and speaks with Piper. It also
   downloads models and voices, and runs the update.

@@ -6,6 +6,7 @@
 // It also downloads dictation models and reading voices (models.mjs) and updates herdr-baa (update.mjs).
 // `--selftest`: records one second and prints how loud it was (the installer's microphone check).
 // `--download <whisper:id|voice:id>`, `--voice-for <lang>`: the installer's downloads.
+// `--doctor`: what doesn't work, and how to fix it (also GET /checks, in the panel).
 import { execFile, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { appendFileSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -13,9 +14,11 @@ import { createServer } from "node:http";
 import { createServer as netServer } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { answerOf, promptFor } from "./answer.mjs";
 import { AutoReader } from "./auto.mjs";
 import { Models, WHISPER } from "./models.mjs";
-import { chosenVoices, listVoices, Speech } from "./speech.mjs";
+import { fromScreen } from "./screen.mjs";
+import { chosenVoices, guessLang, listVoices, Speech } from "./speech.mjs";
 import { Updates } from "./update.mjs";
 import { vocabulary } from "./vocab.mjs";
 
@@ -71,6 +74,7 @@ function settings() {
     model: expand(d.model ?? "") || models.defaultWhisper(),
     language: d.language ?? "auto",
     vocabulary: d.vocabulary ?? [],
+    answer: d.answer !== false,
   };
 }
 
@@ -85,6 +89,7 @@ function speechSettings() {
   const r = s.speech ?? {};
   return {
     engine: r.engine === "say" ? "say" : "piper",
+    auto: r.auto === "all" ? "all" : "picked",
     piper: expand(r.piper ?? found(join(HOME, ".local/bin/piper"), "piper")),
     voicesDir: expand(r.voicesDir ?? join(HOME, ".local/share/piper/voices")),
     voices: { ...(r.voices && typeof r.voices === "object" ? r.voices : {}), ...chosenFile() },
@@ -181,6 +186,55 @@ function readSettings() {
   }
 }
 const HC = found(join(HOME, ".local/bin/hc"), "hc");
+
+/** Reading every agent's answers (`all`), or only the terminals picked. */
+function readAll(all) {
+  const s = readSettings();
+  (s.speech ??= {}).auto = all ? "all" : "picked";
+  writeFileSync(`${SETTINGS}.${process.pid}`, JSON.stringify(s, null, 2) + "\n");
+  renameSync(`${SETTINGS}.${process.pid}`, SETTINGS);
+  auto.setAll(all);
+  return { all };
+}
+
+function hcRun(args) {
+  return new Promise((resolve) => execFile(HC, args, { timeout: 5000 }, (err, out) => resolve(err ? null : out)));
+}
+
+/** The question terminal `address` waits on, when its agent waits for one (screen.mjs). */
+async function question(address) {
+  if (!address) return null;
+  const t = await hcRun(["get", address, "--json"]).then((o) => (o ? JSON.parse(o) : null), () => null);
+  if (t?.status?.state !== "blocked") return null;
+  const seen = fromScreen((await hcRun(["read", address])) ?? "");
+  return seen?.choices?.length ? seen : null;
+}
+
+/** What herdr-baa needs, each {name, ok, detail, fix}. */
+async function checks() {
+  const s = settings();
+  const r = speechSettings();
+  const runs = (cmd, args) => new Promise((resolve) => execFile(cmd, args, { timeout: 5000 }, (err) => resolve(!err || err.code !== "ENOENT")));
+  const out = [];
+  const add = (name, ok, detail, fix) => out.push({ name, ok: Boolean(ok), detail, ...(ok ? {} : { fix }) });
+  add("Recorder", await runs(s.rec, ["--version"]), s.rec, "brew install sox");
+  add("Transcriber", await runs(s.whisper, ["--help"]), s.whisper, "brew install whisper-cpp");
+  add("Dictation model", s.model && existsSync(s.model), s.model || "none", "Download one in Voice: settings");
+  if (r.engine === "piper") {
+    add("Piper", await runs(r.piper, ["--help"]), r.piper, "uv tool install piper-tts");
+    add("Reading voice", listVoices(r.voicesDir).length > 0, r.voicesDir, "Download one in Voice: settings");
+  }
+  if (r.rewrite) add("Claude Code (rewrites answers for the ear)", await runs(r.claude, ["--version"]), r.claude, "Install Claude Code, or set speech.rewrite to false");
+  add("herdr-core (hc)", await runs(HC, ["--version"]), HC, "Install herdr-core");
+  let space = null;
+  try {
+    space = JSON.parse(readFileSync(join(APP, "keys.json"), "utf8")).terminal?.space;
+  } catch {}
+  add("Space dictates", space?.args?.name === "baa-space", space ? JSON.stringify(space) : "not bound", "Turn it on in Voice: settings");
+  const last = speech.peek();
+  if (last.error) add("Last reading", false, last.error, "See baad.log");
+  return out;
+}
 const auto = new AutoReader({ speech, settings: speechSettings, log, file: AUTO, hc: HC });
 
 // --- recording ------------------------------------------------------------------------------
@@ -201,7 +255,7 @@ function startRecording(terminal) {
   const exited = new Promise((resolve) => proc.once("close", resolve));
   const rec = { proc, dir, wav, exited, stderr, partial: "", vocab: "" };
   current = rec;
-  void vocabulary(HC, terminal, s.vocabulary).then((v) => (rec.vocab = v));
+  void vocabulary(HC, terminal, s.vocabulary).then((v) => (rec.question ? null : (rec.vocab = v)));
   return new Promise((resolve, reject) => {
     proc.once("spawn", () => {
       if (s.server) {
@@ -465,18 +519,32 @@ async function serve() {
   const routes = {
     "GET /health": async () => ({ ok: true, version: VERSION, pid: process.pid }),
     "POST /dictation/start": async (body) => {
-      const m = settings().model;
-      if (!m || !existsSync(m)) throw new Error("No dictation model yet: download one in Voice: settings");
+      const s = settings();
+      if (!s.model || !existsSync(s.model)) throw new Error("No dictation model yet: download one in Voice: settings");
       speech.silence();
-      return startRecording(body?.terminal);
+      const started = await startRecording(body?.terminal);
+      const seen = s.answer ? await question(body?.terminal) : null;
+      log(`dictation: ${body?.terminal} ${seen ? `waits on "${seen.question}": ${seen.choices.join(", ")}` : "no question"}`);
+      // A one-word answer is easy to mishear: whisper is told the words to expect.
+      if (current && seen) Object.assign(current, { question: seen, vocab: promptFor(seen, guessLang(seen.question)) });
+      return { ...started, question: Boolean(seen) };
     },
     "GET /dictation/peek": async () => ({ ...meter(current ? tail(current.wav, BAND_SAMPLES) : null), text: current?.partial ?? "", recording: Boolean(current), full: current ? current.proc.exitCode !== null || current.proc.signalCode !== null : false }),
-    "POST /dictation/stop": async () => ({ text: await stopRecording() }),
+    "POST /dictation/stop": async () => {
+      const seen = current?.question;
+      const text = await stopRecording();
+      const answer = answerOf(text, seen);
+      if (seen) log(`dictation: heard "${text}"${answer ? `, pressed ${answer}` : ", typed"}`);
+      return answer ? { text, answer } : { text };
+    },
     "POST /dictation/cancel": async () => (cancelRecording(), {}),
     "POST /speech/auto": async (body) => ({ on: auto.toggle(body?.terminal) }),
-    "POST /speech/state": async (body) => ({ on: auto.on.has(String(body?.address ?? "")) }),
+    "POST /speech/state": async (body) => ({ on: auto.on.has(String(body?.address ?? "")), all: auto.all, terminals: auto.states() }),
+    "POST /speech/all": async (body) => readAll(body?.all === true),
     "GET /speech/peek": async () => speech.peek(),
     "POST /speech/stop": async () => (speech.silence(), {}),
+    "POST /speech/replay": async (body) => (auto.replay(body?.address ? String(body.address) : null), {}),
+    "GET /checks": async () => ({ checks: await checks() }),
     "GET /speech/voices": async () => voices(),
     "POST /speech/voice": async (body) => choose(String(body?.id ?? "")),
     "GET /models": async () => dictationModels(),
@@ -551,5 +619,9 @@ const fail = (e) => (console.error(String(e?.message ?? e)), process.exit(1));
 if (process.argv.includes("--selftest")) selftest().catch(fail);
 else if (arg("--download") !== null) cliDownload(arg("--download")).catch(fail);
 else if (arg("--voice-for") !== null) models.preferredVoice(arg("--voice-for")).then((v) => console.log(v ?? ""), fail);
+else if (process.argv.includes("--doctor")) checks().then((all) => {
+  for (const c of all) console.log(`${c.ok ? "ok  " : "FIX "} ${c.name}: ${c.ok ? c.detail : `${c.detail} → ${c.fix}`}`);
+  process.exit(all.every((c) => c.ok) ? 0 : 1);
+}, fail);
 else if (process.argv.includes("--recommended-model")) console.log(WHISPER.find((m) => m.recommended).id);
 else serve();

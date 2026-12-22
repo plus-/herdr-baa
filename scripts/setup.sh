@@ -112,7 +112,7 @@ stop_helper "$data/daemon.json"
 
 # --- the mods -----------------------------------------------------------------------------------
 # All checked before any is replaced: a mod that doesn't load leaves the installed ones as they were.
-mods="baa-space baa-dictation baa-panel"
+mods="baa-space baa-dictation baa-panel baa-stop baa-replay"
 mkdir -p "$app/mods"
 for m in $mods; do
   rm -rf "$app/mods/$m.new" && cp -R "$root/mods/$m" "$app/mods/$m.new"
@@ -120,7 +120,7 @@ for m in $mods; do
 done
 for m in $mods; do rm -rf "$app/mods/$m" && mv "$app/mods/$m.new" "$app/mods/$m"; done
 rm -rf "$app/mods/voice-pill" "$app/mods/voice-read" "$app/mods/voice-voices" "$app/mods/voice-toggle" # earlier versions' mods
-say "mods: baa-space, baa-dictation, baa-panel (checked)"
+say "mods: $(echo $mods | sed "s/ /, /g") (checked)"
 
 # --- a dictation model and reading voices, asked once ---------------------------------------------
 [ -z "$update" ] || models= # an update asks nothing
@@ -181,5 +181,6 @@ fi
   const [f, version, source] = process.argv.slice(1);
   require("fs").writeFileSync(f, JSON.stringify({ version, source, installedAt: new Date().toISOString() }, null, 2) + "\n");
 ' "$data/install.json" "$version" "$source"
+"$base/baad" --doctor | grep '^FIX' | sed 's/^FIX */  to fix: /' || true
 say "herdr-baa $version ready: hold Space in an agent's terminal (Claude Code, Pi, Codex…) and speak; release to insert."
 say "settings: \"Voice: settings\" in the palette (cmd-shift-p)"

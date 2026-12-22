@@ -22,5 +22,5 @@ if [ -f "$data/daemon.json" ] && [ -n "$node" ]; then
   pid=$("$node" -e 'try { console.log(JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).pid) } catch {}' "$data/daemon.json")
   [ -n "$pid" ] && kill "$pid" 2>/dev/null
 fi
-rm -rf "$app/mods/baa-space" "$app/mods/baa-dictation" "$app/mods/baa-panel" "$lib" "$data"
+rm -rf "$app/mods/baa-space" "$app/mods/baa-dictation" "$app/mods/baa-panel" "$app/mods/baa-stop" "$app/mods/baa-replay" "$lib" "$data"
 echo "herdr-baa: removed (models in ~/.local/share/whisper and voices in ~/.local/share/piper/voices kept)"

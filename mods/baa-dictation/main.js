@@ -2,7 +2,8 @@
 // in an agent's terminal and says, in shared("herdr-baa.hold"), when Space is released (or Escape
 // cancels). It records through baad (the helper on 127.0.0.1) and writes the words heard so far into
 // the agent's input as they come, then the final text at the release, and Enter with settings.json's
-// dictation.send.
+// dictation.send. When the agent waits on a question, nothing is typed while Space is held, and a
+// dictation that names one of the choices ("deux", "Vert") presses its number instead.
 // The agent's own cursor shows the voice: it sits on a block character it draws inverted, so the
 // cursor grows with the voice and shrinks in silence, and breathes while the last words are transcribed.
 // The input is edited with backspaces and pastes (through the clipboard, given back at the end);
@@ -41,7 +42,9 @@ export default class VoiceDictation extends View {
       this.clipboard = await exec("sh", ["-c", "LC_ALL=en_US.UTF-8 pbpaste"]).then((r) => r.stdout ?? "", () => null);
       this.baad = await connect(cx);
       const send = await sendOnRelease();
-      await this.call("POST", "/dictation/start", { terminal: this.hold.target });
+      const started = await this.call("POST", "/dictation/start", { terminal: this.hold.target });
+      // Keys typed into a question's dialog would pick or edit its choices.
+      const quiet = started.question === true;
       let text = "";
       let level = 0;
       while (!this.released()) {
@@ -52,7 +55,7 @@ export default class VoiceDictation extends View {
           notify({ title: "Dictation stopped at 10 minutes", body: "Only the first 10 minutes are kept: release Space to insert them." });
         }
         level = Math.max(Number(p.level) || 0, level * FALL);
-        await this.show(words(text), CURSOR[Math.min(CURSOR.length - 1, Math.round(level * (CURSOR.length - 1)))]);
+        if (!quiet) await this.show(words(text), CURSOR[Math.min(CURSOR.length - 1, Math.round(level * (CURSOR.length - 1)))]);
         await cx.sleep(PEEK_MS);
       }
       if (this.released() === "cancel") {
@@ -62,13 +65,17 @@ export default class VoiceDictation extends View {
         let done = null;
         this.call("POST", "/dictation/stop").then((r) => (done = { r }), (e) => (done = { e }));
         for (let i = 0; !done; i++) {
-          await this.show(words(text), CURSOR[BREATH[i % BREATH.length]]);
+          if (!quiet) await this.show(words(text), CURSOR[BREATH[i % BREATH.length]]);
           await cx.sleep(100);
         }
         if (done.e) throw done.e;
         const said = this.released() === "cancel" ? "" : clean(done.r.text);
-        await this.show(said && !send ? `${said} ` : said);
-        if (said && send) run("terminal.send_key", { keys: "enter", terminal: this.hold.target });
+        if (said && done.r.answer) {
+          run("terminal.send_key", { keys: String(done.r.answer), terminal: this.hold.target });
+        } else {
+          await this.show(said && !send ? `${said} ` : said);
+          if (said && send) run("terminal.send_key", { keys: "enter", terminal: this.hold.target });
+        }
       }
     } catch (e) {
       failure = e;

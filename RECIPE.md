@@ -83,10 +83,15 @@ It updates the same way, or from `Voice: settings` (Update).
   target, phase: down | up | cancel | done }`), `terminal.send_key` (ASCII keys by name),
   `terminal.paste` for other characters, `pane.focus`, `closeOverlay`.
 - `mods/baa-dictation`: `fetch` to the helper, `exec("sh", …pbcopy/pbpaste with LC_ALL=en_US.UTF-8)`,
-  `terminal.paste {}`, `terminal.send_key` (`backspace`, `left`, `right`), `notify`.
+  `terminal.paste {}`, `terminal.send_key` (`backspace`, `left`, `right`), `notify`. When
+  `/dictation/start` says the agent waits on a question, nothing is typed while Space is held, and
+  `/dictation/stop`'s `answer` (a choice named by number or label, `answer.mjs`) is pressed as a key.
+- `mods/baa-stop`, `mods/baa-replay` (like baa-space, 1×1 windows with a palette entry each): one
+  `POST /speech/stop` or `/speech/replay`, then `closeOverlay`.
 - `mods/baa-panel` (`kind: "dialog"`, palette entry `Voice: settings`): `hc(["get", t, "--json"])`,
   `readTextFile`/`writeTextFile` on `keys.json` (adds or removes `terminal.space` →
-  `mod.open {name: "baa-space"}`), `theme()`, `h_flex`/`v_flex` from `gpui-base`.
+  `mod.open {name: "baa-space"}`), `theme()`, `h_flex`/`v_flex` from `gpui-base`; `agents()` for the
+  list of agents read aloud; `GET /checks` for what's missing (also `baad --doctor`, run by the installer).
 - `daemon/baad.mjs`, a Node HTTP server on 127.0.0.1 (port and token in
   `data/herdr-baa/daemon.json`, mode 0600), started by the mods with
   `nohup ~/.local/share/herdr-baa/baad &`, exiting after 30 idle minutes unless reading is on:
@@ -94,11 +99,14 @@ It updates the same way, or from `Voice: settings` (Update).
   `vocab.mjs`'s prompt (repo, branch, recent files, the conversation's names, `dictation.vocabulary`);
   `speech.mjs` (rewrite, Piper, `afplay`), `sessions.mjs` (Claude Code: `~/.claude/sessions/<pid>.json`
   → `~/.claude/projects/*/<sessionId>.jsonl`; Pi: the latest `~/.pi/agent/sessions/--<cwd>--/*.jsonl`;
-  any other agent: its `--session <file>.jsonl` argument), `auto.mjs` (polls the files every 400ms, `hc get` every 1s;
+  any other agent: its `--session <file>.jsonl` argument), `auto.mjs` (polls the files every 400ms, `hc get` every 1s,
+  and with `speech.auto: "all"` follows every agent `hc ls --json` lists; one reading per agent at a time:
+  another agent's waits, then starts with its name, or takes over once the current one is quiet 1.5 s;
   status `blocked` → the question and its choices, or the permission, read as written in the
   question's language and voice; Claude Code writes the question to its session only once
   answered, so `screen.mjs` reads it off the screen with `hc read`: the dialog under the last ───
-  rule, its question and numbered choices, or "Do you want to proceed?" and the tool it's for).
+  rule, its question and numbered choices, or "Do you want to proceed?" and the tool it's for; leaving
+  `blocked` stops what's still being said).
 - `models.mjs`: whisper.cpp models and Piper voices downloaded from Hugging Face at pinned revisions,
   each file checked (size, SHA-256 or Piper's MD5) before it takes its place; `update.mjs`: GitHub's
   latest release, asked once a day, and the update (the install line, run detached).
@@ -124,7 +132,8 @@ It updates the same way, or from `Voice: settings` (Update).
 - Claude Code writes an answer's text block to its session file once the block is complete: the
   reading starts at each block's end, not word by word. Pastes over ~200 characters are split (some
   agents fold long pastes into a token).
-- Two terminals reading at once share one reading. macOS only (pbcopy, afplay).
+- Keys typed into Claude Code's question dialog move or pick its choices: a dictation into a waiting
+  question types nothing until it's over. macOS only (pbcopy, afplay).
 
 ## Done when
 

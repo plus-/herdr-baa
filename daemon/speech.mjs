@@ -1,7 +1,8 @@
 // Reading answers aloud: a small model rewrites them for the ear (claude -p, streamed) and says their
 // language, the sentences are synthesized as they come with Piper, in the voice chosen for that
 // language (or macOS's `say`), and played one after the other. One reading at a time. In auto-read,
-// an answer's parts are fed as the agent writes them and read in one session per turn.
+// an answer's parts are fed as the agent writes them and read in one session per turn; another agent
+// that writes meanwhile waits its turn, and its name is said first.
 import { spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
@@ -13,6 +14,9 @@ const SAMPLE_RATE = 22050;
 const CHUNK_CHARS = 160;
 /** The first chunk may end at a comma once this long: the voice starts sooner. */
 const FIRST_CHARS = 30;
+
+/** A reading quiet this long (all said, nothing being rewritten) lets another agent's reading start. */
+const HAND_OVER_MS = 1500;
 
 /** A part waits for this much text, or a paragraph's end, before it goes to the rewrite. */
 const PART_CHARS = 300;
@@ -41,18 +45,20 @@ export class Speech {
     this.dir = dir;
     this.log = log;
     this.run = null;
-    /** Stopped by the person: the rest of this turn stays quiet. */
-    this.muted = false;
-    /** Per answer part, how much of its text went to the reading. */
+    /** Agents whose reading the person stopped: the rest of their turn stays quiet. */
+    this.muted = new Set();
+    /** Per agent and answer part, how much of its text went to the reading. */
     this.fed = new Map();
-    this.live = null; // {run, chunks, rewriter}
+    this.live = null; // {address, run, chunks, rewriter}
+    /** Agents that wrote while another was read, in order: what they wrote, read after. */
+    this.waiting = new Map(); // address → {name, s, items, ended}
   }
 
   /** Starts reading `text` aloud with settings `s`, ending the reading before. Returns at once.
    *  `voice`: this voice, whatever the language. */
   speak(text, s, voice = null) {
     if (!text.trim()) throw new Error("Nothing to read");
-    if (this.live) this.muted = true;
+    if (this.live) this.muted.add(this.live.address);
     this.stop();
     const run = this.newRun(voice);
     const chunks = new Channel();
@@ -65,75 +71,145 @@ export class Speech {
     void this.perform(run, s, chunks);
   }
 
-  newRun(voice, live = false) {
+  newRun(voice, address = null) {
     mkdirSync(this.dir, { recursive: true, mode: 0o700 });
-    const run = { phase: "preparing", stopped: false, dir: mkdtempSync(join(this.dir, "say-")), procs: new Set(), lang: null, voice, live };
+    const run = { phase: "preparing", stopped: false, dir: mkdtempSync(join(this.dir, "say-")), procs: new Set(), lang: null, voice, address, said: false };
     this.run = run;
     return run;
   }
 
-  /** An answer's text (`id`: one part of it) as the agent writes it: what's complete goes to the reading. */
-  feed(id, text, streaming, s) {
-    if (this.muted) return;
-    const from = this.fed.get(id) ?? 0;
+  /** Another agent's reading is under way: `address` waits its turn. */
+  busy(address) {
+    const run = this.run;
+    return Boolean(run && !run.stopped && run.address !== address && (run.said || !run.address));
+  }
+
+  /** The live reading of `address`, started when there's none. `name`: said first, when several agents are read. */
+  liveFor(address, name, s) {
+    const l = this.live;
+    return l && l.address === address && !l.run.stopped && this.run === l.run ? l : this.startLive(s, address, name);
+  }
+
+  /** An answer's text (`id`: one part of it) as agent `address` writes it: what's complete goes to the reading. */
+  feed(address, name, id, text, streaming, s) {
+    if (this.muted.has(address)) return;
+    const key = `${address} ${id}`;
+    const from = this.fed.get(key) ?? 0;
     const end = readyEnd(text, from, !streaming);
     if (end <= from) return;
-    this.fed.set(id, end);
+    this.fed.set(key, end);
     const part = text.slice(from, end);
     if (!part.trim()) return;
-    const live = this.live && !this.live.run.stopped && this.run === this.live.run ? this.live : this.startLive(s);
+    if (this.busy(address)) return this.later(address, name, s).items.push({ part });
+    const live = this.liveFor(address, name, s);
     if (live.rewriter && !live.rewriter.failed) live.rewriter.send(forModel(part), part);
     else chunk(plain(part), live.chunks, false);
   }
 
-  /** Says `text` as it is, in `lang`'s voice, after what was fed before it. */
-  announce(text, s, lang) {
-    if (this.muted) return;
-    const live = this.live && !this.live.run.stopped && this.run === this.live.run ? this.live : this.startLive(s);
+  /** Says `text` as it is, in `lang`'s voice, after what agent `address` had written before it. */
+  announce(address, name, text, s, lang) {
+    if (this.muted.has(address)) return;
+    if (this.busy(address)) return this.later(address, name, s).items.push({ text, lang });
+    const live = this.liveFor(address, name, s);
     if (live.rewriter && !live.rewriter.failed) live.rewriter.say(text, lang);
     else say(text, lang, live.chunks);
   }
 
-  /** The person sent a message: the rewrite starts now, so it's ready when the answer comes. */
-  prewarm(s) {
-    if (this.muted || !s.rewrite || this.live) return;
-    this.startLive(s).run.phase = "waiting";
+  later(address, name, s) {
+    let w = this.waiting.get(address);
+    if (!w) this.waiting.set(address, (w = { name, s, items: [], ended: false }));
+    w.s = s;
+    this.timer ??= setInterval(() => this.handOver(), 250).unref();
+    return w;
   }
 
-  startLive(s) {
+  /** An agent whose reading has said all it had, and stays quiet a while, lets the next one speak: what
+   *  it writes later waits its turn. */
+  handOver() {
+    if (!this.waiting.size) {
+      clearInterval(this.timer);
+      this.timer = null;
+      return;
+    }
+    const l = this.live;
+    if (!l || l.run !== this.run || l.run.phase !== "waiting" || Date.now() - l.run.waitingAt < HAND_OVER_MS) return;
+    if (l.chunks.items.length || (l.rewriter && !l.rewriter.failed && (l.rewriter.current || l.rewriter.queue.length))) return;
+    this.live = null;
+    this.close(l);
+  }
+
+  /** The next agent that waited is read, once nothing else is. */
+  next() {
+    if (this.run && !this.run.stopped) return;
+    for (const [address, w] of this.waiting) {
+      this.waiting.delete(address);
+      if (this.muted.has(address) || !w.items.length) continue;
+      const live = this.startLive(w.s, address, w.name);
+      for (const it of w.items) {
+        if (it.part !== undefined) {
+          if (live.rewriter && !live.rewriter.failed) live.rewriter.send(forModel(it.part), it.part);
+          else chunk(plain(it.part), live.chunks, false);
+        } else if (live.rewriter && !live.rewriter.failed) live.rewriter.say(it.text, it.lang);
+        else say(it.text, it.lang, live.chunks);
+      }
+      if (w.ended) this.close(live);
+      return;
+    }
+  }
+
+  /** The person sent agent `address` a message: the rewrite starts now, so it's ready when the answer comes. */
+  prewarm(address, s) {
+    if (this.muted.has(address) || !s.rewrite || this.live || this.busy(address)) return;
+    this.startLive(s, address, null).run.phase = "waiting";
+  }
+
+  startLive(s, address, name) {
     this.stop();
-    const run = this.newRun(null, true);
+    const run = this.newRun(null, address);
+    run.prefix = name ? `${name}.` : null;
     const chunks = new Channel();
     const rewriter = s.rewrite ? new Rewriter(run, s, chunks, LIVE_PROMPT) : null;
     rewriter?.done.catch((e) => this.log(`rewrite: ${e.message}`));
-    this.live = { run, chunks, rewriter };
+    this.live = { address, run, chunks, rewriter };
     void this.perform(run, s, chunks);
     return this.live;
   }
 
-  /** The agent's turn ended: what's fed is read, then the reading ends. */
-  turnEnd() {
+  /** Agent `address`'s turn ended: what's fed is read, then its reading ends. */
+  turnEnd(address) {
+    this.muted.delete(address);
+    for (const k of this.fed.keys()) if (k.startsWith(`${address} `)) this.fed.delete(k);
+    const w = this.waiting.get(address);
+    if (w) w.ended = true;
+    if (this.live?.address !== address) return;
     const l = this.live;
     this.live = null;
-    this.muted = false;
-    this.fed.clear();
-    if (!l) return;
+    this.close(l);
+  }
+
+  close(l) {
     if (l.rewriter && !l.rewriter.failed) {
       l.rewriter.end();
       void l.rewriter.done.catch(() => {}).finally(() => l.chunks.end());
     } else l.chunks.end();
   }
 
-  /** The person spoke or stopped the reading: quiet until the agent's next turn. */
+  /** The person spoke or stopped the reading: quiet until each agent's next turn. */
   silence() {
-    if (this.live || this.run) this.muted = true;
+    if (this.run?.address) this.muted.add(this.run.address);
+    for (const address of this.waiting.keys()) this.muted.add(address);
+    this.waiting.clear();
     this.stop();
   }
 
-  /** The person sent a message: the reading ends, and the next turn is read. */
-  interrupt() {
-    this.muted = false;
-    this.stop();
+  /** The person answered agent `address`: what it was saying ends, and its next turn is read. */
+  interrupt(address) {
+    this.muted.delete(address);
+    this.waiting.delete(address);
+    if (this.run?.address === address) {
+      this.stop();
+      this.next();
+    }
   }
 
   /** Where the reading is: idle, preparing (rewriting), speaking or error. */
@@ -163,6 +239,9 @@ export class Speech {
           run.voice = voiceFor(s, run.lang ?? guessLang(c));
           if (!run.voice) throw new Error(`No Piper voice in ${s.voicesDir}`);
         }
+        run.said = true;
+        if (run.prefix) clips.push(await synthesize(run, s, run.prefix, n++));
+        run.prefix = null;
         clips.push(await synthesize(run, s, c, n++));
       }
     })().finally(() => clips.end());
@@ -171,10 +250,13 @@ export class Speech {
       for (let clip = await clips.next(); clip !== null && !run.stopped; clip = await clips.next()) {
         run.phase = "speaking";
         await exec(run, s.player, [clip], "Reading aloud needs a player");
-        if (run.live && !run.stopped) run.phase = "waiting";
+        if (run.address && !run.stopped) [run.phase, run.waitingAt] = ["waiting", Date.now()];
       }
       await synthesizing;
-      if (!run.stopped && this.run === run) this.run = null;
+      if (!run.stopped && this.run === run) {
+        this.run = null;
+        this.next();
+      }
     } catch (e) {
       if (run.stopped) return;
       this.log(`speech: ${e.message}`);
@@ -183,6 +265,7 @@ export class Speech {
       setTimeout(() => {
         if (this.run === run) this.run = null;
         end(run);
+        this.next();
       }, 6000).unref();
     } finally {
       if (this.run !== run) end(run);
@@ -432,6 +515,7 @@ export function guessLang(text) {
   for (const w of text.toLowerCase().match(/[a-zàâçéèêëîïôûùüÿœ']+/g) ?? []) {
     if (FR_WORDS.has(w)) fr++;
     if (EN_WORDS.has(w)) en++;
+    if (/[àâçéèêëîïôûùüÿœ]/.test(w)) fr++;
   }
   return fr > en ? "fr" : "en";
 }

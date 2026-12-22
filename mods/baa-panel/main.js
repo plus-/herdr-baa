@@ -1,8 +1,9 @@
 // baa-panel: the palette's "Voice: settings", all of herdr-baa in one place:
 // - dictation: whether holding Space dictates (keys.json's Space binding in terminals, to baa-space),
 //   and whether releasing it sends (settings.json's dictation.send);
-// - reading: whether the focused terminal's agent has its answers read aloud as they come (baad then
-//   follows the agent's session);
+// - reading: every agent's answers read aloud as they come, or only those of the agents switched on
+//   (baad then follows the agent's session), with Stop and Read again;
+// - checks: what herdr-baa needs that's missing, with the fix;
 // - the dictation model: the installed ones and the ones to download (models.mjs), a click uses or
 //   downloads one;
 // - the Piper voices, by language: a click on an installed one makes it read its language from now on,
@@ -11,7 +12,7 @@
 
 import { View, div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { appHome, checking, closeOverlay, exec, focused, hc, home, props, readTextFile, theme, writeTextFile } from "herdr";
+import { agents, appHome, checking, closeOverlay, exec, focused, hc, home, props, readTextFile, theme, writeTextFile } from "herdr";
 
 const START_WAIT_MS = 4000;
 const POLL_MS = 500;
@@ -28,6 +29,9 @@ export default class VoicePanel extends View {
     this.error = null;
     this.terminal = null; // hc get --json of the focused terminal
     this.on = null; // auto-read there
+    this.all = false; // every agent is read
+    this.reading = {}; // address → read aloud
+    this.checks = []; // GET /checks: what fails
     this.why = null; // why it can't be turned on there
     this.dictation = null; // Space bound to baa-space
     this.dictationWhy = null;
@@ -51,8 +55,8 @@ export default class VoicePanel extends View {
         if (t) {
           const got = await hc(["get", t, "--json"]);
           if (got.code === 0) this.terminal = JSON.parse(got.stdout);
-          this.on = (await call(this.baad, "POST", "/speech/state", { address: this.terminal?.address ?? t })).on;
         }
+        await this.readState(this.terminal?.address ?? t);
         this.list = await call(this.baad, "GET", "/speech/voices");
         this.models = await call(this.baad, "GET", "/models");
         this.downloads = this.models.downloads;
@@ -65,8 +69,17 @@ export default class VoicePanel extends View {
     });
   }
 
+  async readState(address) {
+    const st = await call(this.baad, "POST", "/speech/state", { address: address ?? "" });
+    Object.assign(this, { on: address ? st.on : null, all: st.all, reading: st.terminals });
+  }
+
   // What needs the network comes after the rest is shown: the voices to download, and the update check.
   async refreshOthers(cx) {
+    try {
+      this.checks = (await call(this.baad, "GET", "/checks")).checks.filter((c) => !c.ok);
+    } catch {}
+    cx.notify();
     try {
       this.available = await call(this.baad, "GET", "/speech/available");
     } catch (e) {
@@ -152,9 +165,44 @@ export default class VoicePanel extends View {
 
   toggle(cx) {
     if (!this.terminal) return;
+    this.toggleAgent(this.terminal.address, cx);
+  }
+
+  // Reading aloud on or off for one agent's terminal.
+  toggleAgent(address, cx) {
     cx.spawn(async (cx) => {
       try {
-        this.on = (await call(this.baad, "POST", "/speech/auto", { terminal: this.terminal })).on;
+        const got = await hc(["get", address, "--json"]);
+        if (got.code !== 0) throw new Error(`No terminal ${address}`);
+        await call(this.baad, "POST", "/speech/auto", { terminal: JSON.parse(got.stdout) });
+        await this.readState(this.terminal?.address);
+        this.why = null;
+      } catch (e) {
+        this.why = message(e);
+      }
+      cx.notify();
+    });
+  }
+
+  toggleAll(cx) {
+    cx.spawn(async (cx) => {
+      try {
+        await call(this.baad, "POST", "/speech/all", { all: !this.all });
+        await cx.sleep(1200); // baad finds the agents on its next look
+        await this.readState(this.terminal?.address);
+        this.why = null;
+      } catch (e) {
+        this.why = message(e);
+      }
+      cx.notify();
+    });
+  }
+
+  // Stop reading, or read the last answer again.
+  act(path, cx) {
+    cx.spawn(async (cx) => {
+      try {
+        await call(this.baad, "POST", path, path === "/speech/replay" ? { address: this.terminal?.address } : undefined);
         this.why = null;
       } catch (e) {
         this.why = message(e);
@@ -219,8 +267,34 @@ export default class VoicePanel extends View {
         this.dictation === true, (cx) => this.toggleDictation(cx), this.dictationWhy))
       .child(setting(t, "send", "Send when Space is released", "The dictated text is submitted, no Enter needed",
         this.send === true, (cx) => this.toggleSend(cx), this.sendWhy))
+      .child(setting(t, "all", "Read every agent's answers", "Else only the agents switched on below",
+        this.all, (cx) => this.toggleAll(cx), null))
       .child(setting(t, "reading", "Read answers aloud here", name,
-        this.on === true, this.terminal ? (cx) => this.toggle(cx) : null, this.why));
+        this.on === true, this.terminal ? (cx) => this.toggle(cx) : null, this.why))
+      .child(h_flex().gap(8)
+        .child(button(t, "stop", "Stop reading", (cx) => this.act("/speech/stop", cx)))
+        .child(button(t, "replay", "Read the last answer again", (cx) => this.act("/speech/replay", cx))));
+  }
+
+  agentList(t) {
+    const rows = agents().map((a) => {
+      const address = a.address.split("/").pop();
+      const on = this.reading[address] === true;
+      return h_flex().id(`a-${address}`).px(10).py(6).gap(8).items_center().rounded(6).cursor_pointer().hover((s) => s.bg(t.input))
+        .on_click((_e, cx) => this.toggleAgent(address, cx))
+        .child(div().w(14).text_color(t.accent).child(on ? "✓" : ""))
+        .child(v_flex().flex_1().gap(1)
+          .child(div().child(`${a.space_name} · ${a.tab_name}`))
+          .child(div().text_size(11).text_color(t.muted).child(`${a.app ?? "agent"} · ${a.title}`)))
+        .child(div().text_size(11).text_color(on ? t.accent : t.muted).child(on ? "read aloud" : "quiet"));
+    });
+    return v_flex().gap(2).child(heading("Agents")).children(rows);
+  }
+
+  checkList(t) {
+    return v_flex().gap(4).px(10).py(8).rounded(6).bg(t.input)
+      .child(div().font_medium().text_color(t.blocked).child("Something needs fixing"))
+      .children(this.checks.map((c) => div().text_size(12).child(`${c.name}: ${c.fix}`)));
   }
 
   render() {
@@ -233,9 +307,11 @@ export default class VoicePanel extends View {
     if (this.error) return body.child(div().text_color(t.blocked).child(this.error));
     if (!this.list || !this.models) return body.child(div().text_color(t.muted).child("Loading…"));
     body = body.when(Boolean(this.update?.available || this.updating), (e) => e.child(this.updateBanner(t)))
+      .when(this.checks.length > 0, (e) => e.child(this.checkList(t)))
       .child(this.sections(t));
     return body
       .child(v_flex().id("lists").flex_1().gap(16).overflow_y_scroll()
+        .child(this.agentList(t))
         .child(this.modelList(t))
         .child(this.voiceList(t)))
       .child(div().text_size(11).text_color(t.muted).child(versionLine(this.update)));
