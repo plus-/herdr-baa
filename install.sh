@@ -16,8 +16,8 @@
 #
 #   --yes        install and download without asking
 #   --no-models  no model or voice download (Voice: settings has them)
-#   --update     what the settings' Update button runs: no question, Space left as it is
-#   --uninstall  removes herdr-baa (the Space binding first); models and voices stay
+#   --update     what the settings' Update button runs: no question, the dictation key left as it is
+#   --uninstall  removes herdr-baa (the dictation key's binding first); models and voices stay
 set -eu
 
 # Everything in main, called on the last line: a download cut short runs nothing, and the whole

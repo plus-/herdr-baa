@@ -10,4 +10,5 @@ jobs:
           node-version: 22
       - run: sh -n install.sh && sh -n uninstall.sh && sh -n scripts/setup.sh && sh -n scripts/pack.sh
       - run: for f in daemon/*.mjs mods/*/main.js; do node --check "$f"; done
+      - run: node --test test/*.mjs
       - run: scripts/pack.sh && tar -tzf dist/herdr-baa-*.tar.gz

@@ -1,7 +1,7 @@
 #!/bin/sh
 # Installs this herdr-baa tree (a release unpacked by install.sh, or a clone) into the Herdr app:
 # its dependencies (asked first), the helper in ~/.local/share/herdr-baa, the mods, a dictation model
-# and reading voices (asked first), and the Space binding, last. Run by install.sh: see it for the
+# and reading voices (asked first), and the dictation key's binding, last. Run by install.sh: see it for the
 # flags. Each step is safe to run again.
 set -eu
 
@@ -163,24 +163,17 @@ if [ -z "$update" ]; then
   fi
 fi
 
-# --- Space, last --------------------------------------------------------------------------------
+# --- the dictation key, last: Space, or the one picked before; an update leaves it as it is ---------
 [ -f "$data/keys.before-herdr-baa.json" ] || cp "$app/keys.json" "$data/keys.before-herdr-baa.json" 2>/dev/null || true
-"$node" -e '
-  const fs = require("fs"), f = process.argv[1];
-  const keys = fs.existsSync(f) ? JSON.parse(fs.readFileSync(f, "utf8")) : {};
-  const term = (keys.terminal ??= {});
-  const ours = (b) => b?.command === "mod.open" && b?.args?.name === "baa-space";
-  if (ours(term.space) || process.argv[2]) process.exit(0);
-  if (term.space) { console.error("Space is already bound in keys.json: " + JSON.stringify(term.space)); process.exit(2); }
-  term.space = { command: "mod.open", args: { name: "baa-space" } };
-  fs.writeFileSync(f + ".tmp", JSON.stringify(keys, null, 2) + "\n");
-  fs.renameSync(f + ".tmp", f);
-' "$app/keys.json" "$update" || say "Space left as it was: turn dictation on in Voice: settings once it's free"
+key=
+[ -n "$update" ] || key=$("$base/baad" --bind-key) || say "dictation isn't on: pick its key in Voice: settings"
+# A modifier alone (Option…) is watched by the helper: it starts now rather than at the first tap.
+if "$base/baad" --watches-key; then nohup "$base/baad" >>"$data/baad.out" 2>&1 </dev/null & fi
 
 "$node" -e '
   const [f, version, source] = process.argv.slice(1);
   require("fs").writeFileSync(f, JSON.stringify({ version, source, installedAt: new Date().toISOString() }, null, 2) + "\n");
 ' "$data/install.json" "$version" "$source"
 "$base/baad" --doctor | grep '^FIX' | sed 's/^FIX */  to fix: /' || true
-say "herdr-baa $version ready: hold Space in an agent's terminal (Claude Code, Pi, Codex…) and speak; release to insert."
+say "herdr-baa $version ready: hold ${key:-your dictation key} in an agent's terminal (Claude Code, Pi, Codex…) and speak; release to insert."
 say "settings: \"Voice: settings\" in the palette (cmd-shift-p)"

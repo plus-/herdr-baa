@@ -2,6 +2,6 @@
   "place": "none",
   "overlay": { "kind": "dialog", "width": 440, "height": 720 },
   "palette": [
-    { "title": "Voice: settings", "command": "mod.open", "args": { "name": "baa-panel" }, "group": "Voice", "words": "dictation dictate space microphone speech speak read aloud auto listen tts piper voice language herdr-baa answers on off" }
+    { "title": "Voice: settings", "command": "mod.open", "args": { "name": "baa-panel" }, "group": "Voice", "words": "dictation dictate space key option hold microphone speech speak read aloud auto listen tts piper voice language herdr-baa answers on off" }
   ]
 }

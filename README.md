@@ -1,7 +1,7 @@
 # herdr-baa
 
-Voice for every coding agent in [Herdr](https://herdr.dev): hold Space in an agent's terminal to
-dictate, and have its answers read aloud as they come. It works with any CLI agent for dictation
+Voice for every coding agent in [Herdr](https://herdr.dev): hold Space (or the key you pick) in an
+agent's terminal to dictate, and have its answers read aloud as they come. It works with any CLI agent for dictation
 (Claude Code, Pi, Codex…) and reads Claude Code and Pi answers. Everything runs on your
 Mac: whisper.cpp for dictation, Piper for the voice.
 
@@ -13,6 +13,12 @@ Mac: whisper.cpp for dictation, Piper for the voice.
   agent's input as you speak, and the agent's cursor grows and shrinks with your voice. Release to
   get the final text, or have it sent at once (`Send when Space is released`). A short press still
   types a space; Escape cancels. Whisper is given the project's words, so names come out right.
+- **Or keep the input still.** `Voice: settings` → `Show the dictation in a float`: a small window shows the
+  recording, its time, your voice and the last words, then `Transcribing…`; the input gets only the final
+  text.
+- **Or hold another key.** `Voice: settings` → `Change`, then press it: a function key, a chord
+  (Control + Space), or Option, Control, Shift or Fn alone. Not Command (macOS doesn't report the release),
+  Escape, Enter, a key that types a character or repeats, or one already bound in `keys.json`.
 - **Answer a question by voice.** When the agent waits on a question with choices, hold Space and say
   one: its number ("deux", "option 2", "the second") or its label ("Vert"). Its key is pressed for you;
   anything else is dropped, with a notice. Nothing is typed into the question while you speak.
@@ -45,7 +51,8 @@ No clone. It downloads the latest release, checks its SHA-256, and installs it i
   and English (about 60 MB each), from Hugging Face, each file checked against its checksum.
 
 Then it copies the mods into Herdr, checks the microphone (macOS asks for access the first time) and
-binds Space in terminals. Every model and voice can also be picked later in `Voice: settings`.
+binds Space in terminals (or the key you had picked). Every model and voice can also be picked later in
+`Voice: settings`.
 
 `--yes` answers yes to everything, `--no-models` skips the downloads, `--version 0.1.0` picks a
 release. The rewrite for the ear uses the [Claude Code](https://claude.com/claude-code) CLI
@@ -66,8 +73,8 @@ curl -fsSL https://raw.githubusercontent.com/plus-/herdr-baa/main/install.sh | s
 ```
 
 Models (`~/.local/share/whisper`) and voices (`~/.local/share/piper/voices`) stay. If Space ever stops
-typing in terminals, turn dictation off in `Voice: settings`, or delete `"space"` from the
-`"terminal"` section of `~/.config/herdr-app/keys.json`.
+typing in terminals, turn dictation off in `Voice: settings`, or delete `"space"` (or your key) from
+the `"terminal"` section of `~/.config/herdr-app/keys.json`.
 
 ## Settings
 
@@ -75,14 +82,15 @@ typing in terminals, turn dictation off in `Voice: settings`, or delete `"space"
 
 ```json
 {
-  "dictation": { "model": "~/.local/share/whisper/ggml-large-v3-turbo-q5_0.bin", "language": "auto", "live": true, "send": false, "vocabulary": ["Okarito", "SOS"] },
+  "dictation": { "model": "~/.local/share/whisper/ggml-large-v3-turbo-q5_0.bin", "language": "auto", "live": true, "float": false, "send": false, "vocabulary": ["Okarito", "SOS"] },
   "speech": { "auto": "picked", "rewrite": true, "model": "haiku", "lengthScale": 1.0, "engine": "piper" },
   "updates": { "check": true }
 }
 ```
 
 - `dictation.language`: `auto`, or a code such as `fr`. `live`: words appear as you speak (needs `whisper-server`).
-  `send`: releasing Space submits the dictated text, no Enter needed (also in `Voice: settings`).
+  `float`: a small window shows the dictation, and the input gets only the final text (also in `Voice: settings`).
+  `send`: releasing the key submits the dictated text, no Enter needed (also in `Voice: settings`).
   `vocabulary`: words whisper should know, on top of the ones it gets on its own: the project's name,
   branch and recent files, and the names and identifiers of the agent's conversation.
 - `dictation.model`: the model's path; `Voice: settings` sets it. `answer`: a dictation naming one
@@ -93,13 +101,22 @@ typing in terminals, turn dictation off in `Voice: settings`, or delete `"space"
   `lengthScale`: Piper's speed (above 1 is slower). `engine`: `say` uses macOS's voices instead of Piper.
 - `updates.check`: ask GitHub once a day whether a new release is out (`false`: never).
 
+The dictation key is the one bound to `baa-space` in the `"terminal"` section of
+`~/.config/herdr-app/keys.json`: `"f5": { "command": "mod.open", "args": { "name": "baa-space" } }`, or
+`"alt"` for Option. After an edit by hand, the first press may still act as the key before.
+
 Keys: to stop or replay from anywhere, bind them in `~/.config/herdr-app/keys.json`, for example
 `"global": { "ctrl-alt-s": { "command": "mod.open", "args": { "name": "baa-stop" } }, "ctrl-alt-r": { "command": "mod.open", "args": { "name": "baa-replay" } } }`.
 
 ## How it works
 
-- `baa-space` gets Space in terminals and holds the keyboard for a moment: a short press passes the
-  space (and the keys typed meanwhile) on, a hold in an agent's terminal starts a dictation.
+- `baa-space` gets the dictation key in terminals and holds the keyboard for a moment: a short press
+  passes the key (and those typed meanwhile) on, a hold in an agent's terminal starts a dictation.
+- Herdr runs a binding on a modifier alone (Option…) only once it's released. So while one is your
+  dictation key, `baad` keeps running and watches it with macOS's own `osascript`: which modifiers are
+  down and how long ago the last key or click was, never which key. That takes no permission. Pressing
+  another key meanwhile cancels, so Option still types its characters. After a restart of the Mac, the
+  first press starts the helper.
 - `baa-dictation` records through the helper and edits the agent's input with backspaces and pastes
   (through the clipboard, given back at the end). A dictation lasts up to 10 minutes: past that, a
   notification says so and only the first 10 minutes are inserted.

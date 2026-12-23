@@ -1,7 +1,8 @@
 #!/bin/sh
-# Removes herdr-baa (also `install.sh --uninstall`). The Space binding goes first, so terminals get
-# their spaces even if the rest fails. By hand: delete "space" from the "terminal" section of
-# ~/.config/herdr-app/keys.json. Whisper models and Piper voices stay: other tools may use them.
+# Removes herdr-baa (also `install.sh --uninstall`). The dictation key's binding goes first, so terminals
+# get their spaces even if the rest fails. By hand: delete the key bound to baa-space ("space") from
+# the "terminal" section of ~/.config/herdr-app/keys.json. Whisper models and Piper voices stay: other
+# tools may use them.
 set -u
 app="${HERDR_APP_HOME:-$HOME/.config/herdr-app}"
 data="$app/data/herdr-baa"
@@ -11,12 +12,12 @@ if [ -n "$node" ] && [ -f "$app/keys.json" ]; then
   "$node" -e '
     const fs = require("fs"), f = process.argv[1];
     const keys = JSON.parse(fs.readFileSync(f, "utf8"));
-    const b = keys.terminal?.space;
-    if (!(b?.command === "mod.open" && b?.args?.name === "baa-space")) process.exit(0);
-    delete keys.terminal.space;
+    const mine = Object.entries(keys.terminal ?? {}).filter(([, b]) => b?.args?.name === "baa-space" || b === "mod.open:baa-space");
+    if (!mine.length) process.exit(0);
+    for (const [key] of mine) delete keys.terminal[key];
     fs.writeFileSync(f + ".tmp", JSON.stringify(keys, null, 2) + "\n");
     fs.renameSync(f + ".tmp", f);
-  ' "$app/keys.json" && echo "herdr-baa: Space binding removed"
+  ' "$app/keys.json" && echo "herdr-baa: dictation key unbound"
 fi
 if [ -f "$data/daemon.json" ] && [ -n "$node" ]; then
   pid=$("$node" -e 'try { console.log(JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).pid) } catch {}' "$data/daemon.json")

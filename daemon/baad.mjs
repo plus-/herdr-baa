@@ -7,15 +7,19 @@
 // `--selftest`: records one second and prints how loud it was (the installer's microphone check).
 // `--download <whisper:id|voice:id>`, `--voice-for <lang>`: the installer's downloads.
 // `--doctor`: what doesn't work, and how to fix it (also GET /checks, in the panel).
+// `--bind-key`: the installer's binding of the dictation key in keys.json, when there's none.
+// `--watches-key`: succeeds when that key is a modifier alone, which only works while this runs.
 import { execFile, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { appendFileSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, renameSync, rmSync, statSync, watchFile, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { createServer as netServer } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { answerOf, promptFor } from "./answer.mjs";
 import { AutoReader } from "./auto.mjs";
+import { HoldWatch } from "./hold.mjs";
+import { bind, bound, DEFAULT_KEY, label, modifier, normalize, refusal } from "./key.mjs";
 import { Models, WHISPER } from "./models.mjs";
 import { fromScreen } from "./screen.mjs";
 import { chosenVoices, guessLang, listVoices, Speech } from "./speech.mjs";
@@ -27,6 +31,7 @@ const APP = process.env.HERDR_APP_HOME || join(HOME, ".config/herdr-app");
 const DATA = join(APP, "data/herdr-baa");
 const STATE = join(DATA, "daemon.json");
 const SETTINGS = join(DATA, "settings.json");
+const KEYS = join(APP, "keys.json");
 const LOG = join(DATA, "baad.log");
 /** The voice chosen per language, from the voice-voices mod. */
 const VOICES = join(DATA, "voices.json");
@@ -46,6 +51,7 @@ const PARTIAL_MIN_BYTES = EMPTY_WAV_BYTES + 32_000;
 const SERVER_READY_MS = 30_000;
 const SERVER_IDLE_MS = 5 * 60_000;
 const DAEMON_IDLE_MS = 30 * 60_000;
+const KEYS_EVERY_MS = 2_000;
 const RATE = 16_000;
 /** The mic's bands: center frequencies (Hz) of the equalizer, read on the last 64 ms. */
 const BANDS = [180, 320, 550, 900, 1500, 2400, 3800];
@@ -186,6 +192,58 @@ function readSettings() {
   }
 }
 const HC = found(join(HOME, ".local/bin/hc"), "hc");
+const HERDR_APP = found(join(HOME, ".local/bin/herdr-app"), "/Applications/Herdr.app/Contents/MacOS/Herdr", join(HOME, "Applications/Herdr.app/Contents/MacOS/Herdr"), "herdr-app");
+
+// --- the dictation key ------------------------------------------------------------------------
+
+function readKeys() {
+  return existsSync(KEYS) ? JSON.parse(readFileSync(KEYS, "utf8")) : {};
+}
+
+/** The key dictation is on, or was on last. */
+function keyState() {
+  const on = bound(readKeys());
+  const key = on ?? readSettings().dictation?.key ?? DEFAULT_KEY;
+  return { on: Boolean(on), key, label: label(key), modifier: Boolean(modifier(key)), phase: hold.phase };
+}
+
+/** Puts dictation on `key` in keys.json (the last one without it, off with null), and remembers it. */
+function setKey(key) {
+  const keys = readKeys();
+  const chosen = normalize(key ?? keyState().key) ?? DEFAULT_KEY;
+  if (typeof key === "string" && refusal(key, keys)) throw new Error(refusal(key, keys));
+  const next = bind(keys, key === null ? null : chosen);
+  const s = readSettings();
+  if (chosen !== (s.dictation?.key ?? DEFAULT_KEY)) {
+    mkdirSync(DATA, { recursive: true, mode: 0o700 });
+    (s.dictation ??= {}).key = chosen;
+    writeFileSync(`${SETTINGS}.${process.pid}`, JSON.stringify(s, null, 2) + "\n");
+    renameSync(`${SETTINGS}.${process.pid}`, SETTINGS);
+  }
+  writeFileSync(`${KEYS}.${process.pid}`, JSON.stringify(next, null, 2) + "\n");
+  renameSync(`${KEYS}.${process.pid}`, KEYS);
+  return keyState();
+}
+
+/** Watches the dictation key when it's a modifier alone. */
+function watchKey() {
+  try {
+    hold.watch(modifier(bound(readKeys())));
+  } catch (e) {
+    log(`keys.json: ${e.message}`);
+  }
+}
+
+/** Opens baa-space as its binding would, unless something else has the keyboard (or it's still open: that would close it). */
+async function openSpace() {
+  const app = (args) => new Promise((resolve) => execFile(HERDR_APP, args, { timeout: 5000 }, (err, out) => (err && log(`herdr-app ${args.join(" ")}: ${err.message}`), resolve(err ? null : out))));
+  const status = await app(["status"]);
+  if (!status || hold.phase !== "down") return;
+  const busy = (JSON.parse(status).overlays ?? []).find((o) => /^(baa-|frame-|layout$|picker$|prompt$|confirm$|menu$|new-menu$|machine-add$|help$)/.test(o ?? ""));
+  if (busy) return log(`hold: ${busy} is open, no dictation`);
+  await app(["do", "mod.open", "--name", "baa-space"]);
+}
+const hold = new HoldWatch({ onDown: () => void openSpace(), log });
 
 /** Reading every agent's answers (`all`), or only the terminals picked. */
 function readAll(all) {
@@ -226,11 +284,12 @@ async function checks() {
   }
   if (r.rewrite) add("Claude Code (rewrites answers for the ear)", await runs(r.claude, ["--version"]), r.claude, "Install Claude Code, or set speech.rewrite to false");
   add("herdr-core (hc)", await runs(HC, ["--version"]), HC, "Install herdr-core");
-  let space = null;
   try {
-    space = JSON.parse(readFileSync(join(APP, "keys.json"), "utf8")).terminal?.space;
-  } catch {}
-  add("Space dictates", space?.args?.name === "baa-space", space ? JSON.stringify(space) : "not bound", "Turn it on in Voice: settings");
+    const key = keyState();
+    add("Dictation key", key.on, key.on ? key.label : "not bound", "Turn it on in Voice: settings");
+  } catch (e) {
+    add("Dictation key", false, e.message, "Fix keys.json");
+  }
   const last = speech.peek();
   if (last.error) add("Last reading", false, last.error, "See baad.log");
   return out;
@@ -529,7 +588,13 @@ async function serve() {
       if (current && seen) Object.assign(current, { question: seen, vocab: promptFor(seen, guessLang(seen.question)) });
       return { ...started, question: Boolean(seen) };
     },
-    "GET /dictation/peek": async () => ({ ...meter(current ? tail(current.wav, BAND_SAMPLES) : null), text: current?.partial ?? "", recording: Boolean(current), full: current ? current.proc.exitCode !== null || current.proc.signalCode !== null : false }),
+    "GET /key": async () => keyState(),
+    "POST /key": async (body) => {
+      const state = setKey(body?.key);
+      watchKey();
+      return state;
+    },
+    "GET /dictation/peek": async () => ({ hold: hold.phase, ...meter(current ? tail(current.wav, BAND_SAMPLES) : null), text: current?.partial ?? "", recording: Boolean(current), full: current ? current.proc.exitCode !== null || current.proc.signalCode !== null : false }),
     "POST /dictation/stop": async () => {
       const seen = current?.question;
       const text = await stopRecording();
@@ -581,13 +646,16 @@ async function serve() {
     log(`listening on ${http.address().port} (pid ${process.pid})`);
     touch();
     auto.start();
-    setInterval(() => auto.active && touch(), 60_000).unref();
+    watchKey();
+    watchFile(KEYS, { interval: KEYS_EVERY_MS }, watchKey);
+    setInterval(() => (auto.active || hold.key) && touch(), 60_000).unref();
     const s = settings();
     if (s.server && s.model && existsSync(s.model)) (server ??= new WhisperServer(s)).touch();
   });
   const shutdown = (why) => {
     log(`exiting: ${why}`);
     cancelRecording();
+    hold.stop();
     speech.stop();
     server?.close();
     try {
@@ -623,5 +691,12 @@ else if (process.argv.includes("--doctor")) checks().then((all) => {
   for (const c of all) console.log(`${c.ok ? "ok  " : "FIX "} ${c.name}: ${c.ok ? c.detail : `${c.detail} → ${c.fix}`}`);
   process.exit(all.every((c) => c.ok) ? 0 : 1);
 }, fail);
+else if (process.argv.includes("--bind-key")) {
+  try {
+    console.log((bound(readKeys()) ? keyState() : setKey()).label);
+  } catch (e) {
+    fail(e);
+  }
+} else if (process.argv.includes("--watches-key")) process.exit(modifier(bound(readKeys())) ? 0 : 1);
 else if (process.argv.includes("--recommended-model")) console.log(WHISPER.find((m) => m.recommended).id);
 else serve();

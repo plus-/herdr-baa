@@ -1,6 +1,7 @@
 // baa-panel: the palette's "Voice: settings", all of herdr-baa in one place:
-// - dictation: whether holding Space dictates (keys.json's Space binding in terminals, to baa-space),
-//   and whether releasing it sends (settings.json's dictation.send);
+// - dictation: whether holding a key dictates, which one (keys.json's binding to baa-space in terminals,
+//   which baad writes), whether releasing it sends, and whether a float shows it (settings.json's
+//   dictation.send and .float);
 // - reading: every agent's answers read aloud as they come, or only those of the agents switched on
 //   (baad then follows the agent's session), with Stop and Read again;
 // - checks: what herdr-baa needs that's missing, with the fix;
@@ -12,15 +13,14 @@
 
 import { View, div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { agents, appHome, checking, closeOverlay, exec, focused, hc, home, props, readTextFile, theme, writeTextFile } from "herdr";
+import { agents, appHome, checking, closeOverlay, exec, focused, hc, home, props, readTextFile, setShared, theme, writeTextFile } from "herdr";
 
 const START_WAIT_MS = 4000;
 const POLL_MS = 500;
 const UPDATE_WAIT_MS = 10 * 60_000;
 const DATA = () => `${appHome()}/data/herdr-baa`;
-const KEYS = () => `${appHome()}/keys.json`;
 const SETTINGS = () => `${DATA()}/settings.json`;
-const OURS = (b) => b?.command === "mod.open" && b?.args?.name === "baa-space";
+const MODIFIERS = { control: "ctrl", alt: "alt", shift: "shift", platform: "cmd", function: "fn" };
 const BAAD = () => `${home()}/.local/share/herdr-baa/baad`;
 
 export default class VoicePanel extends View {
@@ -33,10 +33,12 @@ export default class VoicePanel extends View {
     this.reading = {}; // address → read aloud
     this.checks = []; // GET /checks: what fails
     this.why = null; // why it can't be turned on there
-    this.dictation = null; // Space bound to baa-space
-    this.dictationWhy = null;
-    this.send = null; // settings.json's dictation.send
-    this.sendWhy = null;
+    this.key = null; // GET /key: the dictation key, and whether it's on
+    this.keyWhy = null;
+    this.picking = false; // the next key pressed is the dictation key
+    this.alone = null; // while picking: the modifier down, with no other key so far
+    this.dictation = {}; // settings.json's dictation: its send and float are switches here
+    this.saveWhy = {}; // why one of them couldn't be saved
     this.models = null; // GET /models
     this.available = null; // GET /speech/available
     this.downloads = {}; // key → {done, total, error}
@@ -44,13 +46,13 @@ export default class VoicePanel extends View {
     this.update = null; // GET /update
     this.updating = null; // what the update says
     this.polling = false;
+    this.handle = cx.focus_handle();
     if (checking()) return;
     cx.spawn(async (cx) => {
       try {
-        const keys = JSON.parse((await readTextFile(KEYS())) ?? "{}");
-        this.dictation = OURS(keys.terminal?.space);
-        this.send = JSON.parse((await readTextFile(SETTINGS())) ?? "{}").dictation?.send === true;
+        this.dictation = JSON.parse((await readTextFile(SETTINGS())) ?? "{}").dictation ?? {};
         this.baad = await connect(cx);
+        this.key = await call(this.baad, "GET", "/key");
         const t = focused()?.terminal;
         if (t) {
           const got = await hc(["get", t, "--json"]);
@@ -222,39 +224,64 @@ export default class VoicePanel extends View {
     });
   }
 
-  // Adds or removes keys.json's Space binding in terminals; refuses when Space is bound to something else.
-  toggleDictation(cx) {
+  // Dictation on `key`, off with null, back on the last key without one; baad refuses a key that's taken.
+  setKey(key, cx) {
+    this.picking = false;
     cx.spawn(async (cx) => {
       try {
-        const before = await readTextFile(KEYS());
-        const keys = before ? JSON.parse(before) : {};
-        const term = (keys.terminal ??= {});
-        const on = OURS(term.space);
-        if (!on && term.space) throw new Error(`Space is already bound to ${JSON.stringify(term.space)} in keys.json`);
-        if (on) delete term.space;
-        else term.space = { command: "mod.open", args: { name: "baa-space" } };
-        await writeTextFile(KEYS(), `${JSON.stringify(keys, null, 2)}\n`, before);
-        this.dictation = !on;
-        this.dictationWhy = null;
+        this.key = await call(this.baad, "POST", "/key", { key });
+        setShared("herdr-baa.key", this.key.key);
+        this.keyWhy = null;
       } catch (e) {
-        this.dictationWhy = message(e);
+        this.keyWhy = message(e);
       }
       cx.notify();
     });
   }
 
-  toggleSend(cx) {
+  pickKey(cx) {
+    this.picking = !this.picking;
+    this.alone = null;
+    this.keyWhy = null;
+    if (this.picking) this.handle.focus();
+    cx.notify();
+  }
+
+  picked(e, cx) {
+    if (!this.picking) return;
+    cx.stop_propagation();
+    this.alone = null;
+    this.setKey(e.keystroke, cx);
+  }
+
+  // A modifier alone is picked as it's released, or it couldn't start a chord.
+  modifiers(e, cx) {
+    if (!this.picking) return;
+    const down = Object.keys(MODIFIERS).filter((m) => e.modifiers[m]);
+    if (!down.length && this.alone) this.setKey(this.alone, cx);
+    else this.alone = down.length === 1 && this.alone !== "" ? MODIFIERS[down[0]] : down.length ? "" : null;
+  }
+
+  keyRow(t) {
+    return h_flex().gap(10).items_center()
+      .child(div().flex_1().text_size(12).text_color(this.picking ? t.foreground : t.muted)
+        .child(this.picking ? "Press the key to hold: F5, Control + Space, Option alone…" : `Key: ${this.key?.label ?? "…"}`))
+      .child(button(t, "pick-key", this.picking ? "Cancel" : "Change", (cx) => this.pickKey(cx)));
+  }
+
+  // Turns settings.json's dictation.<name> on or off.
+  toggleSetting(name, cx) {
     cx.spawn(async (cx) => {
       try {
         const before = await readTextFile(SETTINGS());
         const s = before ? JSON.parse(before) : {};
-        const send = s.dictation?.send !== true;
-        (s.dictation ??= {}).send = send;
+        const on = s.dictation?.[name] !== true;
+        (s.dictation ??= {})[name] = on;
         await writeTextFile(SETTINGS(), `${JSON.stringify(s, null, 2)}\n`, before);
-        this.send = send;
-        this.sendWhy = null;
+        this.dictation = s.dictation;
+        this.saveWhy = {};
       } catch (e) {
-        this.sendWhy = message(e);
+        this.saveWhy = { [name]: message(e) };
       }
       cx.notify();
     });
@@ -262,11 +289,17 @@ export default class VoicePanel extends View {
 
   sections(t) {
     const name = this.terminal ? `${this.terminal.title || this.terminal.address} · ${this.terminal.address}` : "No terminal focused";
+    const key = this.key?.label ?? "a key";
+    const short = this.key?.modifier ? "a short press does nothing" : this.key?.key === "space" ? "a short press types a space" : "a short press goes to the terminal";
     return v_flex().gap(14).pb(12).border_b_1().border_color(t.input)
-      .child(setting(t, "dictation", "Hold Space to dictate", "In every agent's terminal; a short press types a space",
-        this.dictation === true, (cx) => this.toggleDictation(cx), this.dictationWhy))
-      .child(setting(t, "send", "Send when Space is released", "The dictated text is submitted, no Enter needed",
-        this.send === true, (cx) => this.toggleSend(cx), this.sendWhy))
+      .child(v_flex().gap(6)
+        .child(setting(t, "dictation", `Hold ${key} to dictate`, `In every agent's terminal; ${short}`,
+          this.key?.on === true, (cx) => this.setKey(this.key?.on ? null : undefined, cx), this.keyWhy))
+        .child(this.keyRow(t)))
+      .child(setting(t, "send", `Send when ${key} is released`, "The dictated text is submitted, no Enter needed",
+        this.dictation.send === true, (cx) => this.toggleSetting("send", cx), this.saveWhy.send))
+      .child(setting(t, "float", "Show the dictation in a float", "The terminal gets only the final text",
+        this.dictation.float === true, (cx) => this.toggleSetting("float", cx), this.saveWhy.float))
       .child(setting(t, "all", "Read every agent's answers", "Else only the agents switched on below",
         this.all, (cx) => this.toggleAll(cx), null))
       .child(setting(t, "reading", "Read answers aloud here", name,
@@ -299,7 +332,8 @@ export default class VoicePanel extends View {
 
   render() {
     const t = theme();
-    let body = v_flex().id("baa-panel").size_full().p(16).gap(12).bg(t.popover).text_color(t.foreground).text_size(13)
+    let body = v_flex().id("baa-panel").track_focus(this.handle)
+      .on_key_down((e, cx) => this.picked(e, cx)).on_modifiers_changed((e, cx) => this.modifiers(e, cx)).size_full().p(16).gap(12).bg(t.popover).text_color(t.foreground).text_size(13)
       .child(h_flex().justify_between().items_center()
         .child(div().font_medium().text_size(14).child("Voice settings"))
         .child(div().id("close").px(6).rounded(4).text_color(t.muted).cursor_pointer().hover((s) => s.bg(t.input))

@@ -1,16 +1,20 @@
-// baa-dictation: an invisible overlay that runs one dictation. baa-space opens it when Space is held
-// in an agent's terminal and says, in shared("herdr-baa.hold"), when Space is released (or Escape
-// cancels). It records through baad (the helper on 127.0.0.1) and writes the words heard so far into
+// baa-dictation: an invisible overlay that runs one dictation. baa-space opens it when the dictation key
+// is held in an agent's terminal and says, in shared("herdr-baa.hold"), when it's released (or Escape
+// cancels); for a modifier alone, baad's watch says so too, should baa-space miss it.
+// It records through baad (the helper on 127.0.0.1) and writes the words heard so far into
 // the agent's input as they come, then the final text at the release, and Enter with settings.json's
-// dictation.send. When the agent waits on a question, nothing is typed while Space is held, and a
+// dictation.send. When the agent waits on a question, nothing is typed while the key is held, and a
 // dictation that names one of the choices ("deux", "Vert") presses its number instead; any other is dropped.
 // The agent's own cursor shows the voice: it sits on a block character it draws inverted, so the
 // cursor grows with the voice and shrinks in silence, and breathes while the last words are transcribed.
 // The input is edited with backspaces and pastes (through the clipboard, given back at the end);
 // baa-space holds the keyboard until "done", so no typed key lands in the middle.
+// With settings.json's dictation.float, baa-space opens it as a small window instead: that shows the
+// voice, the last words and the transcription, and the input gets only the final text.
 
 import { View, div } from "gpui-kit";
-import { appHome, checking, closeOverlay, exec, focused, home, notify, props, readTextFile, run, setShared, shared } from "herdr";
+import { h_flex } from "gpui-base";
+import { appHome, checking, closeOverlay, exec, focused, home, notify, props, readTextFile, run, setShared, shared, theme } from "herdr";
 
 const HOLD = "herdr-baa.hold";
 const PEEK_MS = 70;
@@ -19,6 +23,8 @@ const FALL = 0.6;
 /** Under the cursor, from silence to a loud voice: the cursor shows what the block leaves dark. */
 const CURSOR = ["▆", "▅", "▄", "▃", "▂", "▁", " "];
 const BREATH = [0, 1, 2, 3, 4, 5, 6, 5, 4, 3, 2, 1];
+/** The end of the words heard so far that fits in the float. */
+const FLOAT_CHARS = 36;
 const START_WAIT_MS = 4000;
 /** Longer pastes may be folded into a "[Pasted text]" token by some agents. */
 const PASTE_CHUNK = 200;
@@ -32,6 +38,9 @@ export default class VoiceDictation extends View {
     this.hold = h && h.phase === "down" ? h : null;
     this.shown = []; // the characters this dictation put in the input, in order
     this.under = false; // the cursor is on the last of them, not after it
+    this.float = props()?.float === true;
+    this.stage = "starting"; // starting | recording | transcribing: what the float shows
+    this.bands = [];
     if (!this.hold) return this.close();
     cx.spawn(async (cx) => this.run(cx));
   }
@@ -45,17 +54,26 @@ export default class VoiceDictation extends View {
       const started = await this.call("POST", "/dictation/start", { terminal: this.hold.target });
       // Keys typed into a question's dialog would pick or edit its choices.
       const quiet = started.question === true;
+      const hidden = quiet || this.float;
       let text = "";
+      this.since = Date.now();
+      this.stage = "recording";
       let level = 0;
       while (!this.released()) {
         const p = await this.call("GET", "/dictation/peek");
         if (p.text) text = p.text;
+        if (this.hold.modifier && (p.hold === "up" || p.hold === "cancel") && !this.released()) setShared(HOLD, { ...this.hold, phase: p.hold });
         if (p.full && !this.full) {
           this.full = true;
-          notify({ title: "Dictation stopped at 10 minutes", body: "Only the first 10 minutes are kept: release Space to insert them." });
+          notify({ title: "Dictation stopped at 10 minutes", body: "Only the first 10 minutes are kept: release the key to insert them." });
         }
         level = Math.max(Number(p.level) || 0, level * FALL);
-        if (!quiet) await this.show(words(text), CURSOR[Math.min(CURSOR.length - 1, Math.round(level * (CURSOR.length - 1)))]);
+        if (this.float) {
+          this.words = clean(text);
+          this.bands = p.bands.map((b, i) => Math.max(b, (this.bands[i] ?? 0) * FALL));
+          cx.notify();
+        }
+        if (!hidden) await this.show(words(text), CURSOR[Math.min(CURSOR.length - 1, Math.round(level * (CURSOR.length - 1)))]);
         await cx.sleep(PEEK_MS);
       }
       if (this.released() === "cancel") {
@@ -63,9 +81,12 @@ export default class VoiceDictation extends View {
         await this.show("");
       } else {
         let done = null;
+        this.stage = "transcribing";
         this.call("POST", "/dictation/stop").then((r) => (done = { r }), (e) => (done = { e }));
         for (let i = 0; !done; i++) {
-          if (!quiet) await this.show(words(text), CURSOR[BREATH[i % BREATH.length]]);
+          this.beat = i;
+          if (this.float) cx.notify();
+          if (!hidden) await this.show(words(text), CURSOR[BREATH[i % BREATH.length]]);
           await cx.sleep(100);
         }
         if (done.e) throw done.e;
@@ -140,8 +161,36 @@ export default class VoiceDictation extends View {
   }
 
   render() {
-    return div();
+    if (!this.float) return div();
+    const t = theme();
+    // A press here would drag the float and take the keyboard from baa-space.
+    const stop = (_e, cx) => cx.stop_propagation();
+    const row = h_flex().id("baa-float").size_full().px(14).gap(10).items_center().text_size(12.5).text_color(t.foreground)
+      .on_mouse_down("left", stop).on_mouse_down("right", stop);
+    if (this.stage === "transcribing") {
+      // Three dots, one lit after the other.
+      const dots = [0, 1, 2].map((i) => div().size(6).rounded(3).bg(Math.floor(this.beat / 2) % 3 === i ? t.accent : t.input));
+      return row.child(h_flex().gap(4).flex_none().children(dots)).child(div().flex_none().font_medium().child("Transcribing…")).child(this.heard(t));
+    }
+    if (this.stage === "starting") return row.child(div().text_color(t.muted).child("Starting…"));
+    const bars = this.bands.map((b) => div().w(3).h(3 + Math.round(b * 15)).rounded(1.5).bg(t.accent));
+    return row
+      .child(div().size(8).rounded(4).flex_none().bg(t.blocked))
+      .child(div().w(100).flex_none().font_medium().child(`Recording ${clock(Date.now() - this.since)}`))
+      .child(h_flex().w(40).h(18).gap(3).flex_none().items_center().children(bars))
+      .child(this.heard(t));
   }
+
+  heard(t) {
+    return div().flex_1().min_w(0).truncate().text_size(12).text_color(t.muted).child(ending(this.words ?? "", FLOAT_CHARS));
+  }
+}
+
+const clock = (ms) => `${Math.floor(ms / 60_000)}:${String(Math.floor(ms / 1000) % 60).padStart(2, "0")}`;
+
+/** The last `max` characters of `text`, from a word's start. */
+function ending(text, max) {
+  return text.length <= max ? text : `…${text.slice(-max).replace(/^\S*\s+/, " ")}`;
 }
 
 function clean(text) {
