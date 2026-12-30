@@ -10,6 +10,7 @@ const HERDR = "dev.herdr.app";
 const HOLD_SECONDS = 0.3;
 const POLL_SECONDS = 0.04;
 const RESTART_MS = 5_000;
+const RESTART_MAX_MS = 5 * 60_000;
 
 const SCRIPT = String.raw`
 ObjC.import("AppKit");
@@ -28,7 +29,10 @@ function run(argv) {
     $.NSRunLoop.currentRunLoop.runUntilDate($.NSDate.dateWithTimeIntervalSinceNow(poll));
     const flags = Number($.CGEventSourceFlagsState(0)) & ALL;
     if (state === "idle") {
-      if (flags !== flag) continue;
+      if (flags !== flag) {
+        if (flags & flag) state = "over";
+        continue;
+      }
       const since = ago(FLAGS_CHANGED);
       if ([KEY_DOWN, LEFT_DOWN, RIGHT_DOWN, SCROLL].some((t) => ago(t) <= since)) state = "over";
       else if (since >= hold) {
@@ -38,7 +42,7 @@ function run(argv) {
     } else if (!(flags & flag)) {
       if (state === "down") say("up");
       state = "idle";
-    } else if (state === "down" && (flags !== flag || ago(KEY_DOWN) <= ago(FLAGS_CHANGED))) {
+    } else if (state === "down" && (flags !== flag || [KEY_DOWN, LEFT_DOWN, RIGHT_DOWN].some((t) => ago(t) <= ago(FLAGS_CHANGED)))) {
       say("cancel");
       state = "over";
     }
@@ -49,7 +53,7 @@ function run(argv) {
 export class HoldWatch {
   /** `onDown` runs once the modifier has been held; `phase` is then "down", until "up" or "cancel". */
   constructor({ onDown, log }) {
-    Object.assign(this, { onDown, log, key: null, phase: null, proc: null });
+    Object.assign(this, { onDown, log, key: null, phase: null, proc: null, wait: RESTART_MS });
   }
 
   /** Watches `key` ("alt"…) from now on, or nothing with null. */
@@ -63,6 +67,7 @@ export class HoldWatch {
   start() {
     const args = [FLAGS[this.key], HOLD_SECONDS, POLL_SECONDS, process.pid, HERDR].map(String);
     const proc = (this.proc = spawn("osascript", ["-l", "JavaScript", "-e", SCRIPT, ...args], { stdio: ["ignore", "pipe", "pipe"] }));
+    const started = Date.now();
     let rest = "";
     let stderr = "";
     proc.stderr.on("data", (b) => (stderr = `${stderr}${b}`.slice(-300)));
@@ -79,8 +84,10 @@ export class HoldWatch {
     proc.once("close", () => {
       if (this.proc !== proc) return;
       this.release();
-      this.log(`the watch on ${this.key} ended, starting it again: ${stderr.trim()}`);
-      this.retry = setTimeout(() => this.start(), RESTART_MS);
+      if (Date.now() - started > RESTART_MAX_MS) this.wait = RESTART_MS;
+      this.log(`the watch on ${this.key} ended, starting it again in ${this.wait / 1000} s: ${stderr.trim()}`);
+      this.retry = setTimeout(() => this.start(), this.wait);
+      this.wait = Math.min(this.wait * 2, RESTART_MAX_MS);
     });
   }
 
@@ -93,6 +100,7 @@ export class HoldWatch {
     clearTimeout(this.retry);
     const proc = this.proc;
     this.key = null;
+    this.wait = RESTART_MS;
     this.release();
     proc?.kill("SIGTERM");
   }

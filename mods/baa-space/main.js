@@ -22,7 +22,7 @@ const KEY = "herdr-baa.key";
 /** settings.json's dictation.float: where the dictation shows itself, and how far from the window's bottom. */
 const FLOAT = { width: 480, height: 40 };
 const FLOAT_BOTTOM = 120;
-const MODIFIERS = { ctrl: "control", alt: "alt", shift: "shift", fn: "function" };
+const MODIFIERS = { ctrl: "control", control: "control", alt: "alt", shift: "shift", fn: "function", function: "function" };
 const PRINTABLE_ASCII = /^[\x20-\x7e]$/;
 
 export default class VoiceSpace extends View {
@@ -32,7 +32,7 @@ export default class VoiceSpace extends View {
     this.out = []; // what the terminal gets, in order: a key's name or a key event
     this.key = shared(KEY) ?? "space";
     this.base = this.key.match(/[^-]+$|-$/)[0]; // "space" of "alt-space"
-    this.modifier = MODIFIERS[this.key];
+    this.modifier = MODIFIERS[this.key.toLowerCase()];
     this.target = focused()?.terminal ?? null;
     const t = this.target;
     this.agent = Boolean(t) && agents().some((a) => a.address === t || a.address.endsWith(`/${t}`));
@@ -115,19 +115,22 @@ export default class VoiceSpace extends View {
   flush(cx) {
     this.state = "passing";
     cx.spawn(async () => {
-      while (this.out.length) {
-        const next = this.out.shift();
-        const text = typed(next);
-        if (text === null) {
-          const action = this.modifier && this.bindings?.[next.keystroke];
-          if (!action || !runBinding(action)) run("terminal.send_key", { keys: named(next), terminal: this.target });
-          continue;
+      try {
+        while (this.out.length) {
+          const next = this.out.shift();
+          const text = typed(next);
+          if (text === null) {
+            const action = this.modifier && this.bindings?.[next.keystroke];
+            if (!action || !runBinding(action)) run("terminal.send_key", { keys: named(next), terminal: this.target });
+            continue;
+          }
+          let all = text;
+          while (this.out.length && typed(this.out[0]) !== null) all += typed(this.out.shift());
+          await paste(all);
         }
-        let all = text;
-        while (this.out.length && typed(this.out[0]) !== null) all += typed(this.out.shift());
-        await paste(all);
+      } finally {
+        this.leave();
       }
-      this.leave();
     });
   }
 

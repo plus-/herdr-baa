@@ -146,8 +146,10 @@ fi
 
 # --- auto-read ----------------------------------------------------------------------------------
 # The helper follows the terminals auto-read was on in: it starts again now rather than at the next use.
+started=
 if [ -s "$data/auto.json" ] && ! grep -q '"terminals":\[\]' "$data/auto.json"; then
   nohup "$base/baad" >>"$data/baad.out" 2>&1 </dev/null &
+  started=1
   say "auto-read: the helper is back, following its terminals"
 fi
 
@@ -168,7 +170,7 @@ fi
 key=
 [ -n "$update" ] || key=$("$base/baad" --bind-key) || say "dictation isn't on: pick its key in Voice: settings"
 # A modifier alone (Option…) is watched by the helper: it starts now rather than at the first tap.
-if "$base/baad" --watches-key; then nohup "$base/baad" >>"$data/baad.out" 2>&1 </dev/null & fi
+if [ -z "$started" ] && "$base/baad" --watches-key; then nohup "$base/baad" >>"$data/baad.out" 2>&1 </dev/null & fi
 
 "$node" -e '
   const [f, version, source] = process.argv.slice(1);

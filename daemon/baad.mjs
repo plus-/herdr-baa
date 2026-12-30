@@ -243,7 +243,7 @@ async function openSpace() {
   if (busy) return log(`hold: ${busy} is open, no dictation`);
   await app(["do", "mod.open", "--name", "baa-space"]);
 }
-const hold = new HoldWatch({ onDown: () => void openSpace(), log });
+const hold = new HoldWatch({ onDown: () => void openSpace().catch((e) => log(`hold: ${e.message}`)), log });
 
 /** Reading every agent's answers (`all`), or only the terminals picked. */
 function readAll(all) {
